@@ -443,6 +443,7 @@ RenderingServer::SkinnedRigResource* RenderingServer::GetRig(RigHandle h) {
 // ---------------------------------------------------------------- Scene Submission & Culling
 
 void RenderingServer::BeginScene(const Camera3D& camera, Color skyClearColor, int viewportWidth, int viewportHeight) {
+    debug_.Clear(); // descarta submissões de frames sem ExecuteScenePasses
     activeCamera_ = camera;
     clearColor_ = skyClearColor;
     const float aspect = (viewportHeight > 0)
@@ -702,6 +703,10 @@ void RenderingServer::ExecuteScenePasses() {
 
     // Pass 4: VFX Mágicos Emissivos / Unlit (orbes, partículas, ondas, pings)
     ExecuteUnlitVfxPass();
+
+    // Pass 5: Debug draw (por cima do VFX, sem toon shader)
+    debug_.Execute();
+    debug_.Clear();
 
     EndMode3D();
     lastStats_ = currentStats_;

@@ -3,6 +3,7 @@
 #include "command_queue.h"
 #include "event_bus.h"
 #include "game_app.h"
+#include "profiler.h"
 #include "../input/input_manager.h"
 #include "../platform/platform_window.h"
 #include "../servers/asset_manager.h"
@@ -30,6 +31,7 @@ private:
     AssetManager assets_{};
     RenderingServer renderer_{};
     AudioServer audio_{};
+    Profiler profiler_{};
 };
 
 } // namespace engine

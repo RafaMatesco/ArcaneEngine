@@ -1,6 +1,7 @@
 #pragma once
 
-#include <functional>
+#include "inplace_task.h"
+
 #include <utility>
 #include <vector>
 
@@ -9,9 +10,10 @@ namespace engine {
 // Fila de Comandos Adiados (Deferred Command Queue):
 // Garante que mutações estruturais (spawn/despawn, resets de cena, trocas de fase)
 // ocorram somente após o término das iterações de FixedUpdate e Update.
+// Sem alocação por comando: callables ficam inline (InplaceTask) e os vetores reaproveitam capacidade.
 class DeferredCommandQueue {
 public:
-    using Command = std::function<void()>;
+    using Command = InplaceTask;
 
     void Enqueue(Command cmd) {
         if (cmd) {
@@ -21,7 +23,7 @@ public:
 
     void Flush() {
         if (pending_.empty()) return;
-        // Move para buffer local permitindo que um comando enfileire novos comandos para o próximo flush com segurança
+        // Troca para buffer local: um comando pode enfileirar novos comandos para o próximo flush com segurança.
         executing_.clear();
         executing_.swap(pending_);
         for (auto& cmd : executing_) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "asset_manager.h"
+#include "debug_draw.h"
 #include "raylib.h"
 
 #include <array>
@@ -147,6 +148,9 @@ public:
 
     const RenderStats& GetLastFrameStats() const { return lastStats_; }
 
+    // Primitivas de debug (wireframe, 1 frame). Desabilitado por padrão.
+    DebugDraw& Debug() { return debug_; }
+
 private:
     struct SkinnedRigResource {
         ModelHandle modelHandle{};
@@ -205,6 +209,7 @@ private:
     std::vector<QueuedParticle> vfxParticleQueue_;
     std::vector<VfxWireCylinderCmd> vfxCylinderQueue_;
 
+    DebugDraw debug_{};
     RenderStats currentStats_{};
     RenderStats lastStats_{};
 };
