@@ -71,8 +71,21 @@ ModelHandle AssetManager::LoadModel(const char* relPath) {
         return {};
     }
     Model m = ::LoadModel(path.c_str());
-    if (m.meshCount <= 0) {
-        TraceLog(LOG_WARNING, "[AssetManager] Falha ao carregar modelo: %s", path.c_str());
+    bool hasValidGeometry = (m.meshCount > 0 && m.meshes != nullptr);
+    if (hasValidGeometry) {
+        bool anyVerts = false;
+        for (int i = 0; i < m.meshCount; ++i) {
+            if (m.meshes[i].vertexCount > 0 && m.meshes[i].vertices != nullptr) {
+                anyVerts = true;
+            } else if (m.meshes[i].vertexCount > 0 && m.meshes[i].vertices == nullptr) {
+                hasValidGeometry = false;
+                break;
+            }
+        }
+        if (!anyVerts) hasValidGeometry = false;
+    }
+    if (!hasValidGeometry) {
+        TraceLog(LOG_WARNING, "[AssetManager] Modelo inválido ou incompleto (buffers ausentes?): %s", path.c_str());
         ::UnloadModel(m);
         return {};
     }

@@ -2,7 +2,10 @@
 
 #include "engine/platform/crash_log.h"
 #include "engine/platform/file_dialog.h"
+#include "engine/platform/file_io.h"
 #include "engine/servers/rendering_server.h"
+
+#include <nlohmann/json.hpp>
 
 #include "imgui.h"
 #include "rlImGui.h"
@@ -620,6 +623,37 @@ void EditorApp::ImportAssetFiles(std::vector<fs::path> files) {
             return !ec && !rel.empty() && rel.native().rfind(L"..", 0) != 0;
         };
 
+        // Copia dependências externas referenciadas por .gltf (buffers .bin e imagens) preservando caminhos relativos.
+        auto copyGltfDependencies = [&](const fs::path& srcGltf, const fs::path& dstDir) {
+            std::string text;
+            if (!engine::ReadFileToString(srcGltf, text)) return;
+            nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
+            if (j.is_discarded() || !j.is_object()) return;
+
+            const fs::path srcDir = srcGltf.parent_path();
+            auto copyUriList = [&](const char* key) {
+                auto it = j.find(key);
+                if (it == j.end() || !it->is_array()) return;
+                for (const auto& item : *it) {
+                    if (!item.is_object()) continue;
+                    auto uit = item.find("uri");
+                    if (uit == item.end() || !uit->is_string()) continue;
+                    const std::string uri = uit->get<std::string>();
+                    if (uri.empty() || uri.rfind("data:", 0) == 0) continue;
+                    const fs::path rel(uri);
+                    if (rel.is_absolute()) continue;
+                    const fs::path depSrc = srcDir / rel;
+                    if (!fs::is_regular_file(depSrc, ec)) continue;
+                    const fs::path depDst = dstDir / rel;
+                    fs::create_directories(depDst.parent_path(), ec);
+                    ec.clear();
+                    fs::copy_file(depSrc, depDst, fs::copy_options::overwrite_existing, ec);
+                }
+            };
+            copyUriList("buffers");
+            copyUriList("images");
+        };
+
         for (const fs::path& src : list) {
             if (!fs::is_regular_file(src, ec) || !engine::AssetDatabase::IsAssetExtension(src.extension())) {
                 ++res.skipped;
@@ -630,20 +664,34 @@ void EditorApp::ImportAssetFiles(std::vector<fs::path> files) {
                 continue; // já está em assets/: não duplica
             }
 
-            const fs::path destDir = root / categoryFolder(src.extension());
-            fs::create_directories(destDir, ec);
+            std::string extLower = src.extension().string();
+            std::transform(extLower.begin(), extLower.end(), extLower.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
             const std::string stem = src.stem().string();
             const std::string ext = src.extension().string();
+
+            // .gltf ganha pasta própria (models/<nome>/) para isolar seu .bin e texturas sem colidir com outros modelos.
+            fs::path destDir = root / categoryFolder(src.extension());
+            if (extLower == ".gltf") destDir /= stem;
+            fs::create_directories(destDir, ec);
+
             fs::path dst = destDir / (stem + ext);
-            for (int n = 1; fs::exists(dst, ec) && n < 1000; ++n) {
-                dst = destDir / (stem + "_" + std::to_string(n) + ext);
+            if (extLower != ".gltf") {
+                for (int n = 1; fs::exists(dst, ec) && n < 1000; ++n) {
+                    dst = destDir / (stem + "_" + std::to_string(n) + ext);
+                }
             }
 
             ec.clear();
-            fs::copy_file(src, dst, fs::copy_options::none, ec);
-            if (ec) ++res.failed;
-            else ++res.imported;
+            const auto opts = (extLower == ".gltf") ? fs::copy_options::overwrite_existing : fs::copy_options::none;
+            fs::copy_file(src, dst, opts, ec);
+            if (ec) {
+                ++res.failed;
+            } else {
+                if (extLower == ".gltf") copyGltfDependencies(src, destDir);
+                ++res.imported;
+            }
         }
         return res;
     });
@@ -766,9 +814,10 @@ void EditorApp::SelectAssetForPreview(AssetGuid guid) {
             }
             models_[guid.value] = info;
         }
-        // Inspeciona nomes de animações (somente glTF/GLB/IQM) e libera imediatamente o array temporário
+        // Só tenta ler animações se o modelo carregou com geometria válida (evita crash em .gltf sem .bin).
+        const auto mit = models_.find(guid.value);
         const std::string ext = LowerExt(entry->relPath);
-        if (ext == ".glb" || ext == ".gltf" || ext == ".iqm") {
+        if (mit != models_.end() && mit->second.valid && (ext == ".glb" || ext == ".gltf" || ext == ".iqm")) {
             int count = 0;
             ModelAnimation* anims = LoadModelAnimations(abs.c_str(), &count);
             if (anims && count > 0) {
