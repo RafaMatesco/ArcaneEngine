@@ -41,11 +41,15 @@ struct Animator {
 
 // Malha com skinning. Se skeletonSource apontar para outra entidade (ex: roupa
 // -> personagem), compartilha a pose dos ossos em tempo real via remapeamento
-// por nome.
+// por nome. surfaceOffset desloca vértices ao longo da normal na GPU (ex: 0.004
+// = 4mm) para eliminar clipping de roupas.
 struct SkinnedMeshRenderer {
   AssetGuid model{};
   Entity skeletonSource{};
   ::Color tint{255, 255, 255, 255};
+  float surfaceOffset = 0.0f;
+  int hiddenMeshMask =
+      0; // bitmask: bit i == 1 oculta o submesh i (Body Masking)
   bool visible = true;
 };
 
@@ -117,6 +121,9 @@ inline void RegisterBuiltinComponents(TypeRegistry &reg) {
       .AddAsset("model", &SkinnedMeshRenderer::model)
       .AddEntityRef("skeletonSource", &SkinnedMeshRenderer::skeletonSource)
       .AddColor("tint", &SkinnedMeshRenderer::tint)
+      .AddFloat("surfaceOffset", &SkinnedMeshRenderer::surfaceOffset, -0.05f,
+                0.05f)
+      .AddInt("hiddenMeshMask", &SkinnedMeshRenderer::hiddenMeshMask)
       .AddBool("visible", &SkinnedMeshRenderer::visible);
 
   reg.Register<BoneAttachment>("BoneAttachment")

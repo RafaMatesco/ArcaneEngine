@@ -37,6 +37,8 @@ struct StaticMeshCmd {
   float rotationDeg = 0.0f;
   Vector3 scale{1.0f, 1.0f, 1.0f};
   Color tint{255, 255, 255, 255};
+  float surfaceOffset = 0.0f;
+  uint32_t hiddenMeshMask = 0;
   float cullRadius = 3.0f;
   float maxDrawDist = 160.0f;
 };
@@ -204,6 +206,7 @@ private:
   int viewPosLoc_ = -1;
   int lightDirLoc_ = -1;
   int ignoreVColLoc_ = -1;
+  int surfaceOffsetLoc_ = -1;
   bool shaderReady_ = false;
   bool initialized_ = false;
 

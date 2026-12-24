@@ -149,6 +149,8 @@ bool EditorApp::OnInit(engine::EngineContext &ctx) {
     recoveryPath_ = untitled;
     recoveryTarget_.clear();
     openRecovery_ = true;
+  } else {
+    openStartupModal_ = true;
   }
   return true;
 }
@@ -1778,6 +1780,9 @@ void EditorApp::RenderViewportTexture(engine::EngineContext &ctx) {
       cmd.rotationDeg = angleDeg;
       cmd.scale = scale;
       cmd.tint = tint;
+      cmd.surfaceOffset = isSkinned ? smr->surfaceOffset : 0.0f;
+      cmd.hiddenMeshMask =
+          isSkinned ? static_cast<uint32_t>(smr->hiddenMeshMask) : 0u;
       const float maxScale = std::max(
           {std::fabs(scale.x), std::fabs(scale.y), std::fabs(scale.z)});
       cmd.cullRadius = mi->pivotRadius * maxScale;

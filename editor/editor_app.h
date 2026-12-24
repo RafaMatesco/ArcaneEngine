@@ -250,6 +250,7 @@ private:
   Camera3D camera_{};
 
   // UI
+  bool openStartupModal_ = false;
   bool inspectorDirectInput_ = true;
   bool resetLayout_ = false;
   bool dockBuilt_ = false;

@@ -326,15 +326,44 @@ void EditorApp::DrawViewportPanel(engine::EngineContext &ctx) {
       bool gizmoConsumed = false;
       if (mode_ == EditorMode::Editing && !vpLooking_ && selected_.IsValid() &&
           scene_.IsAlive(selected_)) {
-        if (engine::Transform3D *t =
-                scene_.Get<engine::Transform3D>(selected_)) {
+        engine::BoneAttachment *ba =
+            scene_.Get<engine::BoneAttachment>(selected_);
+        Matrix boneLocal = MatrixIdentity();
+        const bool hasActiveBone =
+            ba &&
+            TryGetEntityBoneMatrix(ba->targetEntity, ba->boneName, boneLocal);
+        const bool lmbPressed =
+            vpHovered_ && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+        const bool lmbDown = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+
+        if (hasActiveBone) {
+          engine::Transform3D offsetT{ba->offsetPos, ba->offsetRotDeg,
+                                      ba->offsetScale};
+          const Matrix boneWorld = MatrixMultiply(
+              boneLocal, ResolveEntityWorldMatrix(ba->targetEntity));
+          const GizmoResult gr = gizmo_.Update(
+              camera_, vpW_, vpH_, localMouse, lmbPressed, lmbDown,
+              ImGui::GetIO().KeyCtrl, offsetT, boneWorld);
+          gizmoConsumed = gr.hovered || gr.active;
+          if (gizmo_.HoveredAxis() != lastGizmoHover_) {
+            lastGizmoHover_ = gizmo_.HoveredAxis();
+            viewportDirty_ = true;
+          }
+          if (gr.changed) {
+            ba->offsetPos = offsetT.position;
+            ba->offsetRotDeg = offsetT.rotationDeg;
+            ba->offsetScale = offsetT.scale;
+            sceneDirty_ = true;
+            viewportDirty_ = true;
+          }
+          if (gr.finished)
+            CommitEdit();
+        } else if (engine::Transform3D *t =
+                       scene_.Get<engine::Transform3D>(selected_)) {
           const Entity parent = scene_.Parent(selected_);
           const Matrix parentWorld = parent.IsValid()
-                                         ? engine::WorldMatrix(scene_, parent)
+                                         ? ResolveEntityWorldMatrix(parent)
                                          : MatrixIdentity();
-          const bool lmbPressed =
-              vpHovered_ && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
-          const bool lmbDown = ImGui::IsMouseDown(ImGuiMouseButton_Left);
           const GizmoResult gr =
               gizmo_.Update(camera_, vpW_, vpH_, localMouse, lmbPressed,
                             lmbDown, ImGui::GetIO().KeyCtrl, *t, parentWorld);
@@ -881,12 +910,52 @@ void EditorApp::DrawInspector() {
       continue;
     }
     if (expanded) {
-      if (ti.name == "Animator") {
+      if (ti.name == "Transform") {
+        const auto *ba = scene_.Get<engine::BoneAttachment>(selected_);
+        const bool lockedByBone = ba && ba->targetEntity.IsValid() &&
+                                  scene_.IsAlive(ba->targetEntity) &&
+                                  !ba->boneName.empty();
+        if (lockedByBone) {
+          ImGui::TextColored(
+              ImVec4(0.95f, 0.78f, 0.30f, 1.0f),
+              "Controlado por BoneAttachment (use offsets ou Gizmo 3D)");
+        }
+        ImGui::BeginDisabled(lockedByBone);
+        for (const PropInfo &p : ti.props)
+          DrawProperty(p, comp);
+        ImGui::EndDisabled();
+      } else if (ti.name == "Animator") {
         DrawAnimatorInspector(selected_,
                               *static_cast<engine::Animator *>(comp));
       } else if (ti.name == "BoneAttachment") {
         DrawBoneAttachmentInspector(
             *static_cast<engine::BoneAttachment *>(comp));
+      } else if (ti.name == "SkinnedMeshRenderer") {
+        auto *smr = static_cast<engine::SkinnedMeshRenderer *>(comp);
+        for (const PropInfo &p : ti.props) {
+          if (p.name != "hiddenMeshMask")
+            DrawProperty(p, comp);
+        }
+        if (const ModelInfo *mi = GetModelInfo(smr->model);
+            mi && mi->meshCount > 1) {
+          if (ImGui::TreeNode("Submeshes Visíveis (Body Masking)")) {
+            const int count = std::min(mi->meshCount, 32);
+            for (int m = 0; m < count; ++m) {
+              bool vis = ((static_cast<uint32_t>(smr->hiddenMeshMask) >> m) &
+                          1u) == 0u;
+              char lbl[48];
+              std::snprintf(lbl, sizeof(lbl), "Submesh %d", m);
+              if (ImGui::Checkbox(lbl, &vis)) {
+                if (vis)
+                  smr->hiddenMeshMask &= ~(1 << m);
+                else
+                  smr->hiddenMeshMask |= (1 << m);
+                AfterWidget(true);
+              }
+            }
+            ImGui::TreePop();
+          }
+        }
       } else {
         for (const PropInfo &p : ti.props)
           DrawProperty(p, comp);
@@ -1586,6 +1655,44 @@ void EditorApp::DrawModals() {
     ImGui::SameLine();
     if (ImGui::Button("Cancelar", ImVec2(120, 0)))
       ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+  }
+
+  if (openStartupModal_) {
+    openStartupModal_ = false;
+    ImGui::OpenPopup("Abrir Cena do Projeto");
+  }
+
+  if (ImGui::BeginPopupModal("Abrir Cena do Projeto", nullptr,
+                             ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::TextDisabled("Projeto: %s", projectDir_.string().c_str());
+    ImGui::Separator();
+
+    if (dbFuture_.valid()) {
+      ImGui::TextDisabled("Escaneando cenas em assets/...");
+    } else {
+      bool anyScene = false;
+      if (ImGui::BeginChild("startup_scenes", ImVec2(380.0f, 180.0f), true)) {
+        for (const auto &entry : db_.Entries()) {
+          if (LowerExt(entry.relPath) != ".scene")
+            continue;
+          anyScene = true;
+          if (ImGui::Selectable(entry.relPath.c_str(), false)) {
+            OpenScene(assetsRoot_ / entry.relPath);
+            ImGui::CloseCurrentPopup();
+          }
+        }
+        if (!anyScene) {
+          ImGui::TextDisabled("Nenhuma cena (.scene) encontrada em assets/.");
+        }
+      }
+      ImGui::EndChild();
+    }
+
+    ImGui::Spacing();
+    if (ImGui::Button("Nova Cena Vazia", ImVec2(180.0f, 0.0f))) {
+      ImGui::CloseCurrentPopup();
+    }
     ImGui::EndPopup();
   }
 }
