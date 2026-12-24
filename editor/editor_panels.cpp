@@ -272,6 +272,11 @@ void EditorApp::DrawViewportPanel(engine::EngineContext &ctx) {
       modeBtn("Escalar (R)", GizmoMode::Scale);
       ImGui::SameLine();
       ImGui::Checkbox("Snap", &gizmo_.snapEnabled);
+      ImGui::SameLine();
+      if (ImGui::Checkbox("Anim", &animPreviewEnabled_))
+        viewportDirty_ = true;
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Rodar preview de animações no modo Editing");
       ImGui::EndDisabled();
 
       ImGui::SameLine(0.0f, 20.0f);
@@ -684,6 +689,134 @@ void EditorApp::DrawProperty(const PropInfo &p, void *data) {
   ImGui::PopID();
 }
 
+void EditorApp::DrawAnimatorInspector(Entity e, engine::Animator &anim) {
+  const TypeInfo *ti = types_.Find("Animator");
+  if (!ti)
+    return;
+
+  // 1. Campo animationSet (opcional; se vazio usa o próprio modelo da entidade)
+  for (const PropInfo &p : ti->props) {
+    if (p.name == "animationSet") {
+      DrawProperty(p, &anim);
+      break;
+    }
+  }
+
+  // 2. Dropdown de clips disponíveis
+  const AssetGuid setGuid = ResolveAnimSetGuid(e, anim);
+  const AnimSetCache *set = GetOrLoadAnimSet(setGuid);
+
+  bool changed = false;
+  const std::string clipPreview =
+      !anim.currentClip.empty()
+          ? anim.currentClip
+          : (set && !set->clipNames.empty() ? set->clipNames[0]
+                                            : "(sem clips)");
+  if (ImGui::BeginCombo("currentClip", clipPreview.c_str())) {
+    if (set) {
+      for (const std::string &cn : set->clipNames) {
+        const bool sel = (anim.currentClip == cn) ||
+                         (anim.currentClip.empty() && cn == set->clipNames[0]);
+        if (ImGui::Selectable(cn.c_str(), sel)) {
+          anim.currentClip = cn;
+          anim.timeSec = 0.0f;
+          changed = true;
+        }
+      }
+    } else {
+      ImGui::TextDisabled("Nenhum clip encontrado no asset.");
+    }
+    ImGui::EndCombo();
+  }
+  AfterWidget(changed);
+
+  // 3. Controles de reprodução + Timeline Scrubber
+  if (set) {
+    if (const ModelAnimation *clip = FindClipInSet(*set, anim.currentClip)) {
+      const float duration =
+          (clip->frameCount > 1)
+              ? static_cast<float>(clip->frameCount - 1) / kAnimFps
+              : 0.0f;
+      const int curFrame = ComputeAnimFrame(anim, *clip);
+
+      if (ImGui::SmallButton(anim.playing ? "Pausar##anim" : "Tocar##anim")) {
+        anim.playing = !anim.playing;
+        viewportDirty_ = true;
+      }
+      ImGui::SameLine();
+      ImGui::TextDisabled("Frame %d / %d (%.2fs)", curFrame,
+                          std::max(0, clip->frameCount - 1), duration);
+
+      if (duration > 0.0f) {
+        float t = anim.timeSec;
+        if (ImGui::SliderFloat("Timeline", &t, 0.0f, duration, "%.2fs")) {
+          anim.timeSec = t;
+          anim.playing =
+              false; // pausa ao arrastar o scrubber para inspeção precisa
+          viewportDirty_ = true;
+        }
+      }
+    }
+  }
+
+  // 4. Demais propriedades (speed, loop)
+  for (const PropInfo &p : ti->props) {
+    if (p.name == "speed" || p.name == "loop") {
+      DrawProperty(p, &anim);
+    }
+  }
+}
+
+void EditorApp::DrawBoneAttachmentInspector(engine::BoneAttachment &ba) {
+  const TypeInfo *ti = types_.Find("BoneAttachment");
+  if (!ti)
+    return;
+
+  // 1. targetEntity (combo + drag-and-drop da Hierarquia)
+  for (const PropInfo &p : ti->props) {
+    if (p.name == "targetEntity") {
+      DrawProperty(p, &ba);
+      break;
+    }
+  }
+
+  // 2. Dropdown com os ossos reais do modelo de targetEntity
+  const ModelInfo *targetModel =
+      (ba.targetEntity.IsValid() && scene_.IsAlive(ba.targetEntity))
+          ? GetModelInfo(EntityRenderModelGuid(ba.targetEntity))
+          : nullptr;
+  bool changed = false;
+  const std::string bonePreview =
+      ba.boneName.empty() ? "(selecionar osso)" : ba.boneName;
+  if (ImGui::BeginCombo("boneName", bonePreview.c_str())) {
+    if (ImGui::Selectable("(nenhum)", ba.boneName.empty())) {
+      ba.boneName.clear();
+      changed = true;
+    }
+    if (targetModel && !targetModel->boneNames.empty()) {
+      for (const std::string &bn : targetModel->boneNames) {
+        const bool sel = (ba.boneName == bn);
+        if (ImGui::Selectable(bn.c_str(), sel)) {
+          ba.boneName = bn;
+          changed = true;
+        }
+      }
+    } else {
+      ImGui::TextDisabled("Alvo sem esqueleto/ossos carregados.");
+    }
+    ImGui::EndCombo();
+  }
+  AfterWidget(changed);
+
+  // 3. Offsets (posição, rotação, escala)
+  for (const PropInfo &p : ti->props) {
+    if (p.name == "offsetPos" || p.name == "offsetRotDeg" ||
+        p.name == "offsetScale") {
+      DrawProperty(p, &ba);
+    }
+  }
+}
+
 void EditorApp::DrawInspector() {
   if (!ImGui::Begin("Inspector")) {
     ImGui::End();
@@ -748,8 +881,16 @@ void EditorApp::DrawInspector() {
       continue;
     }
     if (expanded) {
-      for (const PropInfo &p : ti.props)
-        DrawProperty(p, comp);
+      if (ti.name == "Animator") {
+        DrawAnimatorInspector(selected_,
+                              *static_cast<engine::Animator *>(comp));
+      } else if (ti.name == "BoneAttachment") {
+        DrawBoneAttachmentInspector(
+            *static_cast<engine::BoneAttachment *>(comp));
+      } else {
+        for (const PropInfo &p : ti.props)
+          DrawProperty(p, comp);
+      }
     }
     ImGui::PopID();
   }

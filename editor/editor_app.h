@@ -21,15 +21,6 @@ namespace editor {
 
 enum class EditorMode : uint8_t { Editing, Playing };
 
-// Editor como um IGameApp: a engine hospeda o editor da mesma forma que hospeda
-// um jogo. Orçamento de performance:
-//  - UI em modo imediato, 60 FPS fixos.
-//  - O viewport 3D só é re-renderizado quando algo muda (viewportDirty_);
-//  parado, reusa a RenderTexture.
-//  - Varredura de assets e hot reload em threads de trabalho; zero I/O de disco
-//  no loop principal.
-//  - Escrita sempre atômica + autosave periódico + autosave de emergência no
-//  shutdown.
 class EditorApp final : public engine::IGameApp {
 public:
   explicit EditorApp(std::filesystem::path projectDir);
@@ -49,6 +40,20 @@ private:
     int meshCount = 0;
     int materialCount = 0;
     int triangleCount = 0;
+    int boneCount = 0;
+    std::vector<std::string> boneNames;
+    bool valid = false;
+  };
+
+  struct AnimSetCache {
+    ModelAnimation *anims = nullptr;
+    int count = 0;
+    std::vector<std::string> clipNames;
+    bool valid = false;
+  };
+
+  struct RemappedClipCache {
+    ModelAnimation anim{};
     bool valid = false;
   };
 
@@ -59,8 +64,6 @@ private:
     bool isAudio = false;
     int animCount = 0;
     std::vector<std::string> animNames;
-    // Preview de áudio em streaming (carrega sob demanda, libera ao
-    // trocar/fechar)
     Music audioStream{};
     bool audioLoaded = false;
     bool audioPlaying = false;
@@ -133,6 +136,27 @@ private:
   static bool IsModelPath(const std::string &relPath);
   static bool IsAudioPath(const std::string &relPath);
 
+  // --- animação, skinning e bone sockets (editor_app.cpp)
+  static constexpr float kAnimFps = 30.0f;
+  engine::AssetGuid ResolveAnimSetGuid(engine::Entity e,
+                                       const engine::Animator &anim) const;
+  const AnimSetCache *GetOrLoadAnimSet(engine::AssetGuid animSetGuid);
+  const ModelAnimation *FindClipInSet(const AnimSetCache &set,
+                                      const std::string &clipName) const;
+  const ModelAnimation *GetOrRemapClip(engine::AssetGuid modelGuid,
+                                       engine::AssetGuid animSetGuid,
+                                       const std::string &clipName,
+                                       const Model &model,
+                                       const ModelAnimation &src);
+  int ComputeAnimFrame(const engine::Animator &anim,
+                       const ModelAnimation &clip) const;
+  void UpdateAnimators(float dt);
+  bool TryGetEntityBoneMatrix(engine::Entity target,
+                              const std::string &boneName,
+                              Matrix &outBoneLocal);
+  Matrix ResolveEntityWorldMatrix(engine::Entity e, int depth = 0);
+  engine::AssetGuid EntityRenderModelGuid(engine::Entity e) const;
+
   // --- viewport (editor_app.cpp)
   void UpdateCamera(engine::EngineContext &ctx, float dt);
   void RenderViewportTexture(engine::EngineContext &ctx);
@@ -148,6 +172,8 @@ private:
   void DrawHierarchy();
   void DrawEntityNode(engine::Entity e);
   void DrawInspector();
+  void DrawAnimatorInspector(engine::Entity e, engine::Animator &anim);
+  void DrawBoneAttachmentInspector(engine::BoneAttachment &ba);
   void DrawProperty(const engine::PropInfo &p, void *data);
   void DrawAssetBrowser(engine::EngineContext &ctx);
   void DrawFolderTreeNode(const std::string &folderRel,
@@ -190,12 +216,12 @@ private:
   double lastWatchScan_ = 0.0;
 
   std::unordered_map<uint64_t, ModelInfo> models_;
+  std::unordered_map<uint64_t, AnimSetCache> animSets_;
+  std::unordered_map<std::string, RemappedClipCache> remappedClips_;
   std::vector<size_t> assetFilterIdx_;
-  std::vector<std::string> assetFolders_;   // pastas reais relativas a assets/
-                                            // (ex: "models", "models/herois")
-  std::vector<std::string> gltfBundleDirs_; // pastas dedicadas a um .gltf (ex:
-                                            // "models/Female_Ranger")
-  std::string currentFolder_;               // "" = raiz assets/
+  std::vector<std::string> assetFolders_;
+  std::vector<std::string> gltfBundleDirs_;
+  std::string currentFolder_;
   std::string assetFilter_;
   std::string assetFilterApplied_;
   bool showAssetDeps_ = false;
@@ -213,6 +239,7 @@ private:
   bool vpHovered_ = false;
   bool vpLooking_ = false;
   bool showGrid_ = true;
+  bool animPreviewEnabled_ = true;
   Gizmo gizmo_{};
   int lastGizmoHover_ = -1;
 
@@ -223,12 +250,18 @@ private:
   Camera3D camera_{};
 
   // UI
-  bool inspectorDirectInput_ =
-      true; // true = 1 clique digita direto (Input*); false = Drag* (duplo
-            // clique / Ctrl+Clique)
+  bool inspectorDirectInput_ = true;
   bool resetLayout_ = false;
   bool dockBuilt_ = false;
   bool openSaveAs_ = false;
+  std::string saveAsName_ = "scenes/nova_cena.scene";
+  std::filesystem::path recoveryPath_;
+  std::filesystem::path recoveryTarget_;
+  bool openRecovery_ = false;
+  std::string statusMsg_;
+  double statusUntil_ = 0.0;
+  void SetStatus(std::string msg);
+
   // Modais de Prefab e Gestão de Assets
   bool openSavePrefab_ = false;
   engine::Entity savePrefabEntity_{};
@@ -245,13 +278,6 @@ private:
   engine::AssetGuid deleteAssetGuid_{};
   std::string deleteFolderRel_;
   std::string deleteLabel_;
-  std::string saveAsName_ = "scenes/nova_cena.scene";
-  std::filesystem::path recoveryPath_;
-  std::filesystem::path recoveryTarget_;
-  bool openRecovery_ = false;
-  std::string statusMsg_;
-  double statusUntil_ = 0.0;
-  void SetStatus(std::string msg);
 };
 
 } // namespace editor

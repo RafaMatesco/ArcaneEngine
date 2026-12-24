@@ -11,7 +11,6 @@
 #include "raymath.h"
 #include "rlImGui.h"
 
-
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -22,9 +21,12 @@ namespace fs = std::filesystem;
 
 namespace editor {
 
+using engine::Animator;
 using engine::AssetGuid;
+using engine::BoneAttachment;
 using engine::Entity;
 using engine::MeshRenderer;
+using engine::SkinnedMeshRenderer;
 using engine::Transform3D;
 
 namespace {
@@ -170,6 +172,10 @@ void EditorApp::Update(engine::EngineContext &ctx, float dt) {
   }
   if (modelsDirty_)
     EnsureModelsLoaded();
+  if ((mode_ == EditorMode::Playing && !ctx.time.paused) ||
+      (mode_ == EditorMode::Editing && animPreviewEnabled_)) {
+    UpdateAnimators(dt);
+  }
   if (preview_.audioLoaded && preview_.audioPlaying) {
     UpdateMusicStream(preview_.audioStream);
   }
@@ -1195,6 +1201,16 @@ bool EditorApp::DeleteAssetFolder(const std::string &folderRel) {
 }
 
 void EditorApp::ReleaseAllModels() {
+  for (auto &[_, rc] : remappedClips_) {
+    if (rc.valid)
+      engine::RenderingServer::UnloadRemappedAnimation(rc.anim);
+  }
+  remappedClips_.clear();
+  for (auto &[_, as] : animSets_) {
+    if (as.anims && as.count > 0)
+      UnloadModelAnimations(as.anims, as.count);
+  }
+  animSets_.clear();
   if (!ctx_)
     return;
   for (auto &[_, mi] : models_) {
@@ -1210,6 +1226,25 @@ void EditorApp::ReloadModelByRelPath(const std::string &relPath) {
   const AssetGuid guid = db_.GuidOf(relPath);
   if (!guid.IsValid())
     return;
+
+  // Limpa caches de animação ligados a este asset
+  auto ait = animSets_.find(guid.value);
+  if (ait != animSets_.end()) {
+    if (ait->second.anims && ait->second.count > 0)
+      UnloadModelAnimations(ait->second.anims, ait->second.count);
+    animSets_.erase(ait);
+  }
+  const std::string guidStr = guid.ToString();
+  for (auto it = remappedClips_.begin(); it != remappedClips_.end();) {
+    if (it->first.find(guidStr) != std::string::npos) {
+      if (it->second.valid)
+        engine::RenderingServer::UnloadRemappedAnimation(it->second.anim);
+      it = remappedClips_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
   auto it = models_.find(guid.value);
   if (it == models_.end())
     return;
@@ -1223,15 +1258,16 @@ void EditorApp::ReloadModelByRelPath(const std::string &relPath) {
 void EditorApp::EnsureModelsLoaded() {
   modelsDirty_ = false;
   const bool scanPending = dbFuture_.valid();
-  scene_.ForEach<MeshRenderer>([&](Entity, MeshRenderer &mr) {
-    if (!mr.model.IsValid() || models_.count(mr.model.value) != 0)
+
+  auto loadGuid = [&](AssetGuid guid) {
+    if (!guid.IsValid() || models_.count(guid.value) != 0)
       return;
-    const auto *entry = db_.Find(mr.model);
+    const auto *entry = db_.Find(guid);
     if (!entry) {
       if (scanPending)
         modelsDirty_ = true;
       else
-        models_[mr.model.value] = ModelInfo{};
+        models_[guid.value] = ModelInfo{};
       return;
     }
     ModelInfo info;
@@ -1242,8 +1278,17 @@ void EditorApp::EnsureModelsLoaded() {
         info.bounds = GetModelBoundingBox(*m);
         info.meshCount = m->meshCount;
         info.materialCount = m->materialCount;
+        info.boneCount = m->boneCount;
         for (int i = 0; i < m->meshCount; ++i)
           info.triangleCount += m->meshes[i].triangleCount;
+        if (m->bones && m->boneCount > 0) {
+          info.boneNames.reserve(static_cast<size_t>(m->boneCount));
+          for (int b = 0; b < m->boneCount; ++b) {
+            info.boneNames.emplace_back(m->bones[b].name[0]
+                                            ? m->bones[b].name
+                                            : ("Bone_" + std::to_string(b)));
+          }
+        }
         const Vector3 a = info.bounds.min;
         const Vector3 b = info.bounds.max;
         const float mx = std::max(std::fabs(a.x), std::fabs(b.x));
@@ -1257,8 +1302,13 @@ void EditorApp::EnsureModelsLoaded() {
       engine::CrashLog::Log(
           "editor", ("não foi possível carregar o modelo: " + abs).c_str());
     }
-    models_[mr.model.value] = info;
-  });
+    models_[guid.value] = std::move(info);
+  };
+
+  scene_.ForEach<MeshRenderer>(
+      [&](Entity, MeshRenderer &mr) { loadGuid(mr.model); });
+  scene_.ForEach<SkinnedMeshRenderer>(
+      [&](Entity, SkinnedMeshRenderer &smr) { loadGuid(smr.model); });
 }
 
 const EditorApp::ModelInfo *EditorApp::GetModelInfo(AssetGuid guid) const {
@@ -1336,6 +1386,235 @@ void EditorApp::SelectAssetForPreview(AssetGuid guid) {
       preview_.audioLoaded = true;
     }
   }
+}
+
+// ------------------------------------------------------------------ animação,
+// skinning e bone sockets
+
+AssetGuid EditorApp::ResolveAnimSetGuid(Entity e, const Animator &anim) const {
+  if (anim.animationSet.IsValid())
+    return anim.animationSet;
+  if (const SkinnedMeshRenderer *smr = scene_.Get<SkinnedMeshRenderer>(e)) {
+    if (smr->model.IsValid())
+      return smr->model;
+  }
+  if (const MeshRenderer *mr = scene_.Get<MeshRenderer>(e)) {
+    if (mr->model.IsValid())
+      return mr->model;
+  }
+  return AssetGuid{};
+}
+
+const EditorApp::AnimSetCache *
+EditorApp::GetOrLoadAnimSet(AssetGuid animSetGuid) {
+  if (!animSetGuid.IsValid())
+    return nullptr;
+  auto it = animSets_.find(animSetGuid.value);
+  if (it != animSets_.end())
+    return it->second.valid ? &it->second : nullptr;
+
+  AnimSetCache cache;
+  const auto *entry = db_.Find(animSetGuid);
+  if (entry && IsModelPath(entry->relPath)) {
+    const std::string ext = LowerExt(entry->relPath);
+    if (ext == ".glb" || ext == ".gltf" || ext == ".iqm") {
+      const std::string abs = (assetsRoot_ / entry->relPath).string();
+      int count = 0;
+      ModelAnimation *anims = LoadModelAnimations(abs.c_str(), &count);
+      if (anims && count > 0) {
+        cache.anims = anims;
+        cache.count = count;
+        cache.clipNames.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+          cache.clipNames.emplace_back(
+              anims[i].name[0] ? anims[i].name : ("Clip " + std::to_string(i)));
+        }
+        cache.valid = true;
+      }
+    }
+  }
+  auto [insIt, _] = animSets_.emplace(animSetGuid.value, std::move(cache));
+  return insIt->second.valid ? &insIt->second : nullptr;
+}
+
+const ModelAnimation *
+EditorApp::FindClipInSet(const AnimSetCache &set,
+                         const std::string &clipName) const {
+  if (!set.valid || !set.anims || set.count <= 0)
+    return nullptr;
+  if (!clipName.empty()) {
+    for (int i = 0; i < set.count; ++i) {
+      if (set.clipNames[static_cast<size_t>(i)] == clipName)
+        return &set.anims[i];
+    }
+  }
+  return &set.anims[0];
+}
+
+const ModelAnimation *EditorApp::GetOrRemapClip(AssetGuid modelGuid,
+                                                AssetGuid animSetGuid,
+                                                const std::string &clipName,
+                                                const Model &model,
+                                                const ModelAnimation &src) {
+  const std::string key =
+      modelGuid.ToString() + ":" + animSetGuid.ToString() + ":" + clipName;
+  auto it = remappedClips_.find(key);
+  if (it != remappedClips_.end())
+    return it->second.valid ? &it->second.anim : nullptr;
+
+  RemappedClipCache rc;
+  rc.valid =
+      engine::RenderingServer::RemapAnimationToModel(model, src, rc.anim);
+  auto [insIt, _] = remappedClips_.emplace(key, std::move(rc));
+  return insIt->second.valid ? &insIt->second.anim : nullptr;
+}
+
+int EditorApp::ComputeAnimFrame(const Animator &anim,
+                                const ModelAnimation &clip) const {
+  if (clip.frameCount <= 1)
+    return 0;
+  const float raw = anim.timeSec * kAnimFps;
+  if (anim.loop) {
+    int f = static_cast<int>(std::floor(raw)) % clip.frameCount;
+    if (f < 0)
+      f += clip.frameCount;
+    return f;
+  }
+  return std::clamp(static_cast<int>(std::floor(raw)), 0, clip.frameCount - 1);
+}
+
+void EditorApp::UpdateAnimators(float dt) {
+  bool anyAdvanced = false;
+  scene_.ForEach<Animator>([&](Entity e, Animator &anim) {
+    if (!anim.playing || std::fabs(anim.speed) < 1e-5f)
+      return;
+    const AssetGuid setGuid = ResolveAnimSetGuid(e, anim);
+    const AnimSetCache *set = GetOrLoadAnimSet(setGuid);
+    if (!set)
+      return;
+    const ModelAnimation *clip = FindClipInSet(*set, anim.currentClip);
+    if (!clip || clip->frameCount <= 1)
+      return;
+
+    const float duration = static_cast<float>(clip->frameCount - 1) / kAnimFps;
+    anim.timeSec += dt * anim.speed;
+    if (anim.loop && duration > 1e-4f) {
+      anim.timeSec = std::fmod(anim.timeSec, duration);
+      if (anim.timeSec < 0.0f)
+        anim.timeSec += duration;
+    } else {
+      anim.timeSec = std::clamp(anim.timeSec, 0.0f, duration);
+    }
+    anyAdvanced = true;
+  });
+  if (anyAdvanced)
+    viewportDirty_ = true;
+}
+
+bool EditorApp::TryGetEntityBoneMatrix(Entity target,
+                                       const std::string &boneName,
+                                       Matrix &outBoneLocal) {
+  if (!target.IsValid() || !scene_.IsAlive(target) || boneName.empty())
+    return false;
+
+  const AssetGuid modelGuid = EntityRenderModelGuid(target);
+  const ModelInfo *mi = GetModelInfo(modelGuid);
+  if (!mi || !mi->valid)
+    return false;
+  Model *model = ctx_->assets.GetModel(mi->handle);
+  if (!model || !model->bones || model->boneCount <= 0)
+    return false;
+
+  int boneIdx = -1;
+  for (int i = 0; i < model->boneCount; ++i) {
+    const std::string bName = model->bones[i].name[0]
+                                  ? model->bones[i].name
+                                  : ("Bone_" + std::to_string(i));
+    if (bName == boneName) {
+      boneIdx = i;
+      break;
+    }
+  }
+  if (boneIdx < 0)
+    return false;
+
+  Transform bt{{0, 0, 0}, QuaternionIdentity(), {1, 1, 1}};
+  bool gotPose = false;
+
+  // Resolve o Animator (da própria entidade ou de seu skeletonSource)
+  Entity animEntity = target;
+  if (const SkinnedMeshRenderer *smr =
+          scene_.Get<SkinnedMeshRenderer>(target)) {
+    if (smr->skeletonSource.IsValid() && scene_.IsAlive(smr->skeletonSource)) {
+      animEntity = smr->skeletonSource;
+    }
+  }
+  if (const Animator *anim = scene_.Get<Animator>(animEntity)) {
+    const AssetGuid setGuid = ResolveAnimSetGuid(animEntity, *anim);
+    if (const AnimSetCache *set = GetOrLoadAnimSet(setGuid)) {
+      if (const ModelAnimation *srcClip =
+              FindClipInSet(*set, anim->currentClip)) {
+        const std::string resolvedName =
+            anim->currentClip.empty() ? set->clipNames[0] : anim->currentClip;
+        if (const ModelAnimation *remapped = GetOrRemapClip(
+                modelGuid, setGuid, resolvedName, *model, *srcClip)) {
+          const int frame = ComputeAnimFrame(*anim, *remapped);
+          if (remapped->framePoses && remapped->framePoses[frame] &&
+              boneIdx < remapped->boneCount) {
+            bt = remapped->framePoses[frame][boneIdx];
+            gotPose = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (!gotPose && model->bindPose) {
+    bt = model->bindPose[boneIdx];
+  }
+
+  outBoneLocal = MatrixMultiply(
+      MatrixMultiply(MatrixScale(bt.scale.x, bt.scale.y, bt.scale.z),
+                     QuaternionToMatrix(bt.rotation)),
+      MatrixTranslate(bt.translation.x, bt.translation.y, bt.translation.z));
+  return true;
+}
+
+Matrix EditorApp::ResolveEntityWorldMatrix(Entity e, int depth) {
+  if (depth > 16 || !e.IsValid() || !scene_.IsAlive(e))
+    return MatrixIdentity();
+
+  if (const BoneAttachment *ba = scene_.Get<BoneAttachment>(e)) {
+    Matrix boneLocal = MatrixIdentity();
+    if (TryGetEntityBoneMatrix(ba->targetEntity, ba->boneName, boneLocal)) {
+      const Transform3D offsetT{ba->offsetPos, ba->offsetRotDeg,
+                                ba->offsetScale};
+      const Matrix targetWorld =
+          ResolveEntityWorldMatrix(ba->targetEntity, depth + 1);
+      return MatrixMultiply(
+          MatrixMultiply(engine::LocalMatrix(offsetT), boneLocal), targetWorld);
+    }
+  }
+
+  const Transform3D *t = scene_.Get<Transform3D>(e);
+  Matrix local = t ? engine::LocalMatrix(*t) : MatrixIdentity();
+  const Entity parent = scene_.Parent(e);
+  if (parent.IsValid()) {
+    return MatrixMultiply(local, ResolveEntityWorldMatrix(parent, depth + 1));
+  }
+  return local;
+}
+
+AssetGuid EditorApp::EntityRenderModelGuid(Entity e) const {
+  if (const SkinnedMeshRenderer *smr = scene_.Get<SkinnedMeshRenderer>(e)) {
+    if (smr->model.IsValid())
+      return smr->model;
+  }
+  if (const MeshRenderer *mr = scene_.Get<MeshRenderer>(e)) {
+    if (mr->model.IsValid())
+      return mr->model;
+  }
+  return AssetGuid{};
 }
 
 // ------------------------------------------------------------------ viewport
@@ -1437,24 +1716,68 @@ void EditorApp::RenderViewportTexture(engine::EngineContext &ctx) {
   }
 
   scene_.ForEach<Transform3D>([&](Entity e, Transform3D &) {
+    const SkinnedMeshRenderer *smr = scene_.Get<SkinnedMeshRenderer>(e);
     const MeshRenderer *mr = scene_.Get<MeshRenderer>(e);
-    const ModelInfo *mi = mr ? GetModelInfo(mr->model) : nullptr;
-    if (mr && !mr->visible)
+
+    AssetGuid modelGuid{};
+    Color tint = WHITE;
+    bool visible = true;
+    bool isSkinned = false;
+
+    if (smr) {
+      modelGuid = smr->model;
+      tint = smr->tint;
+      visible = smr->visible;
+      isSkinned = true;
+    } else if (mr) {
+      modelGuid = mr->model;
+      tint = mr->tint;
+      visible = mr->visible;
+    }
+    if (!visible)
       return;
 
-    const Matrix world = engine::WorldMatrix(scene_, e);
+    const ModelInfo *mi = GetModelInfo(modelGuid);
+    const Matrix world = ResolveEntityWorldMatrix(e);
     Vector3 pos, axis, scale;
     float angleDeg = 0.0f;
     DecomposeWorldMatrix(world, pos, axis, angleDeg, scale);
 
     if (mi) {
+      // Aplica pose de animação em SkinnedMeshRenderer (próprio ou
+      // compartilhado via skeletonSource)
+      if (isSkinned) {
+        Entity animEntity = (smr->skeletonSource.IsValid() &&
+                             scene_.IsAlive(smr->skeletonSource))
+                                ? smr->skeletonSource
+                                : e;
+        if (const Animator *anim = scene_.Get<Animator>(animEntity)) {
+          const AssetGuid setGuid = ResolveAnimSetGuid(animEntity, *anim);
+          if (const AnimSetCache *set = GetOrLoadAnimSet(setGuid)) {
+            if (const ModelAnimation *srcClip =
+                    FindClipInSet(*set, anim->currentClip)) {
+              if (Model *model = ctx.assets.GetModel(mi->handle)) {
+                const std::string resolvedName = anim->currentClip.empty()
+                                                     ? set->clipNames[0]
+                                                     : anim->currentClip;
+                if (const ModelAnimation *remapped = GetOrRemapClip(
+                        modelGuid, setGuid, resolvedName, *model, *srcClip)) {
+                  const int frame = ComputeAnimFrame(*anim, *remapped);
+                  UpdateModelAnimation(*model, *remapped, frame);
+                }
+              }
+            }
+          }
+        }
+      }
+
       engine::StaticMeshCmd cmd;
       cmd.model = mi->handle;
       cmd.position = pos;
       cmd.rotationAxis = axis;
       cmd.rotationDeg = angleDeg;
       cmd.scale = scale;
-      cmd.tint = mr->tint;
+      cmd.tint = tint;
       const float maxScale = std::max(
           {std::fabs(scale.x), std::fabs(scale.y), std::fabs(scale.z)});
       cmd.cullRadius = mi->pivotRadius * maxScale;
@@ -1470,9 +1793,8 @@ void EditorApp::RenderViewportTexture(engine::EngineContext &ctx) {
   // Destaque OBB da selecionada + Gizmo 3D (somente no modo edição)
   if (selected_.IsValid() && scene_.IsAlive(selected_)) {
     if (scene_.Get<Transform3D>(selected_)) {
-      const Matrix world = engine::WorldMatrix(scene_, selected_);
-      const MeshRenderer *mr = scene_.Get<MeshRenderer>(selected_);
-      const ModelInfo *mi = mr ? GetModelInfo(mr->model) : nullptr;
+      const Matrix world = ResolveEntityWorldMatrix(selected_);
+      const ModelInfo *mi = GetModelInfo(EntityRenderModelGuid(selected_));
       const BoundingBox bb = mi ? mi->bounds
                                 : BoundingBox{Vector3{-0.28f, -0.28f, -0.28f},
                                               Vector3{0.28f, 0.28f, 0.28f}};
@@ -1495,18 +1817,20 @@ void EditorApp::PickAt(float localX, float localY) {
   float bestDist = std::numeric_limits<float>::max();
 
   scene_.ForEach<Transform3D>([&](Entity e, Transform3D &) {
-    const MeshRenderer *mr = scene_.Get<MeshRenderer>(e);
-    if (mr && !mr->visible)
+    if (const SkinnedMeshRenderer *smr = scene_.Get<SkinnedMeshRenderer>(e);
+        smr && !smr->visible)
       return;
-    const ModelInfo *mi = mr ? GetModelInfo(mr->model) : nullptr;
+    if (const MeshRenderer *mr = scene_.Get<MeshRenderer>(e);
+        mr && !mr->visible)
+      return;
+
+    const ModelInfo *mi = GetModelInfo(EntityRenderModelGuid(e));
     const BoundingBox localBox =
         mi ? mi->bounds
            : BoundingBox{Vector3{-0.25f, -0.25f, -0.25f},
                          Vector3{0.25f, 0.25f, 0.25f}};
 
-    // Picking OBB exato: transforma o raio para o espaço local da entidade
-    // (respeita rotação, escala e pai).
-    const Matrix world = engine::WorldMatrix(scene_, e);
+    const Matrix world = ResolveEntityWorldMatrix(e);
     const Matrix inv = MatrixInvert(world);
     Ray localRay;
     localRay.position = Vector3Transform(worldRay.position, inv);

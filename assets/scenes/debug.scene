@@ -2,8 +2,17 @@
   "entities": [
     {
       "components": {
-        "MeshRenderer": {
+        "Animator": {
+          "animationSet": "3a04bb765a25286f",
+          "currentClip": "Idle_Loop",
+          "loop": true,
+          "playing": false,
+          "speed": 2.0,
+          "timeSec": 0.0
+        },
+        "SkinnedMeshRenderer": {
           "model": "fe96ef22841aae90",
+          "skeletonSource": 0,
           "tint": [
             255,
             255,
@@ -30,7 +39,223 @@
           ]
         }
       },
-      "name": "Woman"
+      "name": "Druida com faca"
+    },
+    {
+      "components": {
+        "SkinnedMeshRenderer": {
+          "model": "664ea3a0fdd9e6dc",
+          "skeletonSource": 0,
+          "tint": [
+            255,
+            255,
+            255,
+            255
+          ],
+          "visible": true
+        },
+        "Transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotationDeg": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "Roupa de druida",
+      "parent": 0
+    },
+    {
+      "components": {
+        "BoneAttachment": {
+          "boneName": "hand_r",
+          "offsetPos": [
+            -0.029999999329447746,
+            0.09000000357627869,
+            0.029999999329447746
+          ],
+          "offsetRotDeg": [
+            90.0,
+            0.0,
+            0.0
+          ],
+          "offsetScale": [
+            0.4000000059604645,
+            0.4000000059604645,
+            0.4000000059604645
+          ],
+          "targetEntity": 0
+        },
+        "MeshRenderer": {
+          "model": "285716ea02383307",
+          "tint": [
+            255,
+            255,
+            255,
+            255
+          ],
+          "visible": true
+        },
+        "Transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotationDeg": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            0.4000000059604645,
+            0.4000000059604645,
+            0.4000000059604645
+          ]
+        }
+      },
+      "name": "Faca",
+      "parent": 0
+    },
+    {
+      "components": {
+        "Animator": {
+          "animationSet": "3a04bb765a25286f",
+          "currentClip": "Idle_Loop",
+          "loop": true,
+          "playing": false,
+          "speed": 2.0,
+          "timeSec": 0.0
+        },
+        "PrefabInstance": {
+          "prefab": "8aec017c9cf6545f"
+        },
+        "SkinnedMeshRenderer": {
+          "model": "fe96ef22841aae90",
+          "skeletonSource": 3,
+          "tint": [
+            255,
+            255,
+            255,
+            255
+          ],
+          "visible": true
+        },
+        "Transform": {
+          "position": [
+            1.9700133800506592,
+            0.33062827587127686,
+            0.264146089553833
+          ],
+          "rotationDeg": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "Druida com faca"
+    },
+    {
+      "components": {
+        "BoneAttachment": {
+          "boneName": "hand_r",
+          "offsetPos": [
+            -0.029999999329447746,
+            0.09000000357627869,
+            0.029999999329447746
+          ],
+          "offsetRotDeg": [
+            90.0,
+            0.0,
+            0.0
+          ],
+          "offsetScale": [
+            0.4000000059604645,
+            0.4000000059604645,
+            0.4000000059604645
+          ],
+          "targetEntity": 3
+        },
+        "MeshRenderer": {
+          "model": "285716ea02383307",
+          "tint": [
+            255,
+            255,
+            255,
+            255
+          ],
+          "visible": true
+        },
+        "Transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotationDeg": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            0.4000000059604645,
+            0.4000000059604645,
+            0.4000000059604645
+          ]
+        }
+      },
+      "name": "Faca",
+      "parent": 3
+    },
+    {
+      "components": {
+        "SkinnedMeshRenderer": {
+          "model": "664ea3a0fdd9e6dc",
+          "skeletonSource": 3,
+          "tint": [
+            255,
+            255,
+            255,
+            255
+          ],
+          "visible": true
+        },
+        "Transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotationDeg": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "Roupa de druida",
+      "parent": 3
     }
   ],
   "version": 1

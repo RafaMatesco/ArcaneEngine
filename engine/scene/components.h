@@ -4,6 +4,8 @@
 
 #include "raymath.h"
 
+#include <string>
+
 namespace engine {
 
 // Componentes genéricos da engine (nenhuma semântica de gameplay).
@@ -23,6 +25,38 @@ struct MeshRenderer {
 // instanciada).
 struct PrefabInstance {
   AssetGuid prefab{};
+};
+
+// Controlador de animação esquelética (glTF/GLB/IQM).
+// Se animationSet estiver vazio, usa os clips embutidos no modelo do
+// SkinnedMeshRenderer da mesma entidade.
+struct Animator {
+  AssetGuid animationSet{};
+  std::string currentClip;
+  float speed = 1.0f;
+  bool loop = true;
+  bool playing = true;
+  float timeSec = 0.0f;
+};
+
+// Malha com skinning. Se skeletonSource apontar para outra entidade (ex: roupa
+// -> personagem), compartilha a pose dos ossos em tempo real via remapeamento
+// por nome.
+struct SkinnedMeshRenderer {
+  AssetGuid model{};
+  Entity skeletonSource{};
+  ::Color tint{255, 255, 255, 255};
+  bool visible = true;
+};
+
+// Bone Socket: anexa a entidade rigidamente a um osso de targetEntity (armas,
+// capacetes, mochilas).
+struct BoneAttachment {
+  Entity targetEntity{};
+  std::string boneName;
+  Vector3 offsetPos{0.0f, 0.0f, 0.0f};
+  Vector3 offsetRotDeg{0.0f, 0.0f, 0.0f};
+  Vector3 offsetScale{1.0f, 1.0f, 1.0f};
 };
 
 // Matriz local TRS (convenção raymath: M = S * R * T aplicada a vetores-coluna
@@ -70,6 +104,27 @@ inline void RegisterBuiltinComponents(TypeRegistry &reg) {
 
   reg.Register<PrefabInstance>("PrefabInstance")
       .AddAsset("prefab", &PrefabInstance::prefab);
+
+  reg.Register<Animator>("Animator")
+      .AddAsset("animationSet", &Animator::animationSet)
+      .AddString("currentClip", &Animator::currentClip)
+      .AddFloat("speed", &Animator::speed, -4.0f, 4.0f)
+      .AddBool("loop", &Animator::loop)
+      .AddBool("playing", &Animator::playing)
+      .AddFloat("timeSec", &Animator::timeSec);
+
+  reg.Register<SkinnedMeshRenderer>("SkinnedMeshRenderer")
+      .AddAsset("model", &SkinnedMeshRenderer::model)
+      .AddEntityRef("skeletonSource", &SkinnedMeshRenderer::skeletonSource)
+      .AddColor("tint", &SkinnedMeshRenderer::tint)
+      .AddBool("visible", &SkinnedMeshRenderer::visible);
+
+  reg.Register<BoneAttachment>("BoneAttachment")
+      .AddEntityRef("targetEntity", &BoneAttachment::targetEntity)
+      .AddString("boneName", &BoneAttachment::boneName)
+      .AddVec3("offsetPos", &BoneAttachment::offsetPos)
+      .AddVec3("offsetRotDeg", &BoneAttachment::offsetRotDeg)
+      .AddVec3("offsetScale", &BoneAttachment::offsetScale);
 }
 
 } // namespace engine
