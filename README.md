@@ -31,6 +31,28 @@ Includes: `#include "engine/core/game_app.h"`.
 
 Para desenvolvimento local lado a lado: `-DFETCHCONTENT_SOURCE_DIR_ARCANE_ENGINE=R:/Dev/ArcaneEngine`.
 
+
+## Compilação e Execução
+
+### Pré-requisitos
+- **CMake** 3.20 ou superior
+- Compilador **C++20** (MSVC / Visual Studio 2022+, Clang ou GCC)
+- **Git** e acesso à internet na primeira configuração (o CMake baixa automaticamente `raylib 5.5`, `nlohmann/json`, `Dear ImGui` e `rlImGui` via `FetchContent`)
+
+### Compilar tudo (Engine + Editor + Testes)
+Na raiz do repositório:
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+```
+
+### Para rodar o editor, basta executar o seguinte comando no terminal:
+- Troque o caminho da raíz do projeto para o seu caminho
+```bash
+.\build\editor\Release\arcane_editor.exe "R:\Dev\ArcaneEngine\"
+```
+
 ## Invariantes
 1. Nada em `engine/` pode incluir código de jogo.
 2. Sem I/O de disco ou alocações recorrentes no hot path; carregue assets via `AssetManager` na inicialização.
