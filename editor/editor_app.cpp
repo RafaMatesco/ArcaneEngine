@@ -8,8 +8,9 @@
 #include <nlohmann/json.hpp>
 
 #include "imgui.h"
-#include "rlImGui.h"
 #include "raymath.h"
+#include "rlImGui.h"
+
 
 #include <algorithm>
 #include <cctype>
@@ -28,1058 +29,1504 @@ using engine::Transform3D;
 
 namespace {
 
-constexpr Color kSky{ 38, 40, 48, 255 };
+constexpr Color kSky{38, 40, 48, 255};
 constexpr double kWatchIntervalSec = 1.5;
 
-fs::path WithSuffix(fs::path p, const char* suffix) {
-    p += suffix;
-    return p;
+fs::path WithSuffix(fs::path p, const char *suffix) {
+  p += suffix;
+  return p;
 }
 
-std::string LowerExt(const std::string& relPath) {
-    std::string e = fs::path(relPath).extension().string();
-    std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return e;
+std::string LowerExt(const std::string &relPath) {
+  std::string e = fs::path(relPath).extension().string();
+  std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return e;
 }
 
-// Extrai posição, eixo/ângulo e escala de uma matriz mundo afim (sem cisalhamento).
-void DecomposeWorldMatrix(const Matrix& m, Vector3& outPos, Vector3& outAxis, float& outAngleDeg, Vector3& outScale) {
-    outPos = Vector3{ m.m12, m.m13, m.m14 };
-    Vector3 colX{ m.m0, m.m1, m.m2 };
-    Vector3 colY{ m.m4, m.m5, m.m6 };
-    Vector3 colZ{ m.m8, m.m9, m.m10 };
-    outScale = Vector3{ Vector3Length(colX), Vector3Length(colY), Vector3Length(colZ) };
+// Extrai posição, eixo/ângulo e escala de uma matriz mundo afim (sem
+// cisalhamento).
+void DecomposeWorldMatrix(const Matrix &m, Vector3 &outPos, Vector3 &outAxis,
+                          float &outAngleDeg, Vector3 &outScale) {
+  outPos = Vector3{m.m12, m.m13, m.m14};
+  Vector3 colX{m.m0, m.m1, m.m2};
+  Vector3 colY{m.m4, m.m5, m.m6};
+  Vector3 colZ{m.m8, m.m9, m.m10};
+  outScale =
+      Vector3{Vector3Length(colX), Vector3Length(colY), Vector3Length(colZ)};
 
-    Matrix rot = MatrixIdentity();
-    if (outScale.x > 1e-6f) {
-        rot.m0 = colX.x / outScale.x; rot.m1 = colX.y / outScale.x; rot.m2 = colX.z / outScale.x;
-    }
-    if (outScale.y > 1e-6f) {
-        rot.m4 = colY.x / outScale.y; rot.m5 = colY.y / outScale.y; rot.m6 = colY.z / outScale.y;
-    }
-    if (outScale.z > 1e-6f) {
-        rot.m8 = colZ.x / outScale.z; rot.m9 = colZ.y / outScale.z; rot.m10 = colZ.z / outScale.z;
-    }
+  Matrix rot = MatrixIdentity();
+  if (outScale.x > 1e-6f) {
+    rot.m0 = colX.x / outScale.x;
+    rot.m1 = colX.y / outScale.x;
+    rot.m2 = colX.z / outScale.x;
+  }
+  if (outScale.y > 1e-6f) {
+    rot.m4 = colY.x / outScale.y;
+    rot.m5 = colY.y / outScale.y;
+    rot.m6 = colY.z / outScale.y;
+  }
+  if (outScale.z > 1e-6f) {
+    rot.m8 = colZ.x / outScale.z;
+    rot.m9 = colZ.y / outScale.z;
+    rot.m10 = colZ.z / outScale.z;
+  }
 
-    const Quaternion q = QuaternionFromMatrix(rot);
-    float angleRad = 0.0f;
-    QuaternionToAxisAngle(q, &outAxis, &angleRad);
-    if (angleRad < 1e-4f || Vector3LengthSqr(outAxis) < 1e-8f) {
-        outAxis = Vector3{ 0.0f, 1.0f, 0.0f };
-        outAngleDeg = 0.0f;
-    } else {
-        outAngleDeg = angleRad * RAD2DEG;
-    }
+  const Quaternion q = QuaternionFromMatrix(rot);
+  float angleRad = 0.0f;
+  QuaternionToAxisAngle(q, &outAxis, &angleRad);
+  if (angleRad < 1e-4f || Vector3LengthSqr(outAxis) < 1e-8f) {
+    outAxis = Vector3{0.0f, 1.0f, 0.0f};
+    outAngleDeg = 0.0f;
+  } else {
+    outAngleDeg = angleRad * RAD2DEG;
+  }
 }
 
-void DrawOrientedBoxWires(engine::DebugDraw& dd, const BoundingBox& localBounds, const Matrix& world, Color col) {
-    const Vector3 mn = localBounds.min;
-    const Vector3 mx = localBounds.max;
-    const Vector3 c[8] = {
-        Vector3Transform({ mn.x, mn.y, mn.z }, world),
-        Vector3Transform({ mx.x, mn.y, mn.z }, world),
-        Vector3Transform({ mx.x, mx.y, mn.z }, world),
-        Vector3Transform({ mn.x, mx.y, mn.z }, world),
-        Vector3Transform({ mn.x, mn.y, mx.z }, world),
-        Vector3Transform({ mx.x, mn.y, mx.z }, world),
-        Vector3Transform({ mx.x, mx.y, mx.z }, world),
-        Vector3Transform({ mn.x, mx.y, mx.z }, world),
-    };
-    constexpr int edges[12][2] = {
-        {0,1},{1,2},{2,3},{3,0},
-        {4,5},{5,6},{6,7},{7,4},
-        {0,4},{1,5},{2,6},{3,7}
-    };
-    for (const auto& e : edges) dd.Line(c[e[0]], c[e[1]], col);
+void DrawOrientedBoxWires(engine::DebugDraw &dd, const BoundingBox &localBounds,
+                          const Matrix &world, Color col) {
+  const Vector3 mn = localBounds.min;
+  const Vector3 mx = localBounds.max;
+  const Vector3 c[8] = {
+      Vector3Transform({mn.x, mn.y, mn.z}, world),
+      Vector3Transform({mx.x, mn.y, mn.z}, world),
+      Vector3Transform({mx.x, mx.y, mn.z}, world),
+      Vector3Transform({mn.x, mx.y, mn.z}, world),
+      Vector3Transform({mn.x, mn.y, mx.z}, world),
+      Vector3Transform({mx.x, mn.y, mx.z}, world),
+      Vector3Transform({mx.x, mx.y, mx.z}, world),
+      Vector3Transform({mn.x, mx.y, mx.z}, world),
+  };
+  constexpr int edges[12][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
+                                {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+  for (const auto &e : edges)
+    dd.Line(c[e[0]], c[e[1]], col);
 }
 
 } // namespace
 
 EditorApp::EditorApp(fs::path projectDir) : projectDir_(std::move(projectDir)) {
-    assetsRoot_ = projectDir_ / "assets";
-    iniPath_ = (projectDir_ / ".arcane" / "editor_layout.ini").string();
+  assetsRoot_ = projectDir_ / "assets";
+  iniPath_ = (projectDir_ / ".arcane" / "editor_layout.ini").string();
 }
 
 void EditorApp::SetStatus(std::string msg) {
-    statusMsg_ = std::move(msg);
-    statusUntil_ = GetTime() + 4.0;
+  statusMsg_ = std::move(msg);
+  statusUntil_ = GetTime() + 4.0;
 }
 
-// ------------------------------------------------------------------ ciclo de vida
+// ------------------------------------------------------------------ ciclo de
+// vida
 
-bool EditorApp::OnInit(engine::EngineContext& ctx) {
-    ctx_ = &ctx;
-    std::error_code ec;
-    fs::create_directories(projectDir_ / ".arcane", ec);
-    fs::create_directories(assetsRoot_, ec);
+bool EditorApp::OnInit(engine::EngineContext &ctx) {
+  ctx_ = &ctx;
+  std::error_code ec;
+  fs::create_directories(projectDir_ / ".arcane", ec);
+  fs::create_directories(assetsRoot_, ec);
 
-    engine::RegisterBuiltinComponents(types_);
+  engine::RegisterBuiltinComponents(types_);
 
-    rlImGuiSetup(true);
-    ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_NavEnableKeyboard;
-    io.IniFilename = iniPath_.c_str();
+  rlImGuiSetup(true);
+  ImGuiIO &io = ImGui::GetIO();
+  io.ConfigFlags |=
+      ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_NavEnableKeyboard;
+  io.IniFilename = iniPath_.c_str();
 
-    camera_.up = Vector3{ 0.0f, 1.0f, 0.0f };
-    camera_.fovy = 60.0f;
-    camera_.projection = CAMERA_PERSPECTIVE;
+  camera_.up = Vector3{0.0f, 1.0f, 0.0f};
+  camera_.fovy = 60.0f;
+  camera_.projection = CAMERA_PERSPECTIVE;
 
-    StartAssetScan();
-    NewScene();
-    lastAutosave_ = GetTime();
-    lastWatchScan_ = GetTime();
+  StartAssetScan();
+  NewScene();
+  lastAutosave_ = GetTime();
+  lastWatchScan_ = GetTime();
 
-    const fs::path untitled = projectDir_ / ".arcane" / "untitled.autosave";
-    if (fs::exists(untitled, ec)) {
-        recoveryPath_ = untitled;
-        recoveryTarget_.clear();
-        openRecovery_ = true;
-    }
-    return true;
+  const fs::path untitled = projectDir_ / ".arcane" / "untitled.autosave";
+  if (fs::exists(untitled, ec)) {
+    recoveryPath_ = untitled;
+    recoveryTarget_.clear();
+    openRecovery_ = true;
+  }
+  return true;
 }
 
-void EditorApp::FixedUpdate(engine::EngineContext&, float) {
-    if (mode_ == EditorMode::Playing) {
-        ++playFixedTicks_;
-        viewportDirty_ = true;
-    }
+void EditorApp::FixedUpdate(engine::EngineContext &, float) {
+  if (mode_ == EditorMode::Playing) {
+    ++playFixedTicks_;
+    viewportDirty_ = true;
+  }
 }
 
-void EditorApp::Update(engine::EngineContext& ctx, float dt) {
-    PollAssetScan();
-    PollAssetImport();
-    if (mode_ == EditorMode::Editing) {
-        PollDroppedFiles();
-        PollAssetWatcher();
-        AutosaveIfNeeded(false);
-    } else if (!ctx.time.paused) {
-        viewportDirty_ = true;
-    }
-    if (modelsDirty_) EnsureModelsLoaded();
-    if (preview_.audioLoaded && preview_.audioPlaying) {
-        UpdateMusicStream(preview_.audioStream);
-    }
-    UpdateCamera(ctx, dt);
-    UpdateWindowTitle();
+void EditorApp::Update(engine::EngineContext &ctx, float dt) {
+  PollAssetScan();
+  PollAssetImport();
+  if (mode_ == EditorMode::Editing) {
+    PollDroppedFiles();
+    PollAssetWatcher();
+    AutosaveIfNeeded(false);
+  } else if (!ctx.time.paused) {
+    viewportDirty_ = true;
+  }
+  if (modelsDirty_)
+    EnsureModelsLoaded();
+  if (preview_.audioLoaded && preview_.audioPlaying) {
+    UpdateMusicStream(preview_.audioStream);
+  }
+  UpdateCamera(ctx, dt);
+  UpdateWindowTitle();
 }
 
-void EditorApp::Render(engine::EngineContext& ctx, float) {
-    ClearBackground(Color{ 25, 25, 28, 255 });
-    // Modo dirty em edição; contínuo durante Play (se não pausado).
-    if (viewportDirty_ && viewportRt_.id != 0) {
-        RenderViewportTexture(ctx);
-        viewportDirty_ = false;
-    }
+void EditorApp::Render(engine::EngineContext &ctx, float) {
+  ClearBackground(Color{25, 25, 28, 255});
+  // Modo dirty em edição; contínuo durante Play (se não pausado).
+  if (viewportDirty_ && viewportRt_.id != 0) {
+    RenderViewportTexture(ctx);
+    viewportDirty_ = false;
+  }
 }
 
-void EditorApp::RenderOverlay(engine::EngineContext& ctx) {
-    // Repassa caracteres coletados por InputManager::PollHardware() (que drenou GetCharPressed() no início do frame)
-    // para a fila de entrada do ImGui antes de ImGui::NewFrame().
-    ImGuiIO& io = ImGui::GetIO();
-    if (io.WantCaptureKeyboard) {
-        for (uint32_t cp : ctx.input.GetTypedCodepoints()) {
-            io.AddInputCharacter(cp);
-        }
+void EditorApp::RenderOverlay(engine::EngineContext &ctx) {
+  // Repassa caracteres coletados por InputManager::PollHardware() (que drenou
+  // GetCharPressed() no início do frame) para a fila de entrada do ImGui antes
+  // de ImGui::NewFrame(). O próprio ImGui ignora caracteres quando nenhum campo
+  // de texto está focado.
+  if (!vpLooking_) {
+    ImGuiIO &io = ImGui::GetIO();
+    for (uint32_t cp : ctx.input.GetTypedCodepoints()) {
+      io.AddInputCharacter(cp);
     }
+  }
 
-    rlImGuiBegin();
-    DrawMenuBar(ctx);
-    DrawDockspace();
-    DrawShortcuts();
-    DrawViewportPanel(ctx);
-    DrawHierarchy();
-    DrawInspector();
-    DrawAssetBrowser(ctx);
-    DrawAssetPreview();
-    DrawProfiler(ctx);
-    DrawModals();
+  rlImGuiBegin();
+  DrawMenuBar(ctx);
+  DrawDockspace();
+  DrawShortcuts();
+  DrawViewportPanel(ctx);
+  DrawHierarchy();
+  DrawInspector();
+  DrawAssetBrowser(ctx);
+  DrawAssetPreview();
+  DrawProfiler(ctx);
+  DrawModals();
 
-    if (mode_ == EditorMode::Editing && pendingEdit_ && !ImGui::IsAnyItemActive() &&
-        !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        pendingEdit_ = false;
-        CommitEdit();
-    }
-    rlImGuiEnd();
+  if (mode_ == EditorMode::Editing && pendingEdit_ &&
+      !ImGui::IsAnyItemActive() && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+    pendingEdit_ = false;
+    CommitEdit();
+  }
+  rlImGuiEnd();
 }
 
-void EditorApp::OnShutdown(engine::EngineContext&) {
-    if (mode_ == EditorMode::Playing) StopPlay();
-    if (pendingEdit_) CommitEdit();
-    AutosaveIfNeeded(true);
-    StopAudioPreview();
-    if (dbFuture_.valid()) dbFuture_.wait();
-    if (watchFuture_.valid()) watchFuture_.wait();
-    if (importFuture_.valid()) importFuture_.wait();
-    ReleaseAllModels();
-    if (viewportRt_.id != 0) {
-        UnloadRenderTexture(viewportRt_);
-        viewportRt_ = RenderTexture2D{};
-    }
-    rlImGuiShutdown();
+void EditorApp::OnShutdown(engine::EngineContext &) {
+  if (mode_ == EditorMode::Playing)
+    StopPlay();
+  if (pendingEdit_)
+    CommitEdit();
+  AutosaveIfNeeded(true);
+  StopAudioPreview();
+  if (dbFuture_.valid())
+    dbFuture_.wait();
+  if (watchFuture_.valid())
+    watchFuture_.wait();
+  if (importFuture_.valid())
+    importFuture_.wait();
+  ReleaseAllModels();
+  if (viewportRt_.id != 0) {
+    UnloadRenderTexture(viewportRt_);
+    viewportRt_ = RenderTexture2D{};
+  }
+  rlImGuiShutdown();
 }
 
-// ------------------------------------------------------------------ Play-in-Editor
+// ------------------------------------------------------------------
+// Play-in-Editor
 
 void EditorApp::StartPlay() {
-    if (mode_ == EditorMode::Playing) return;
-    if (pendingEdit_) {
-        pendingEdit_ = false;
-        CommitEdit();
-    }
-    gizmo_.Cancel();
-    playSnapshot_ = CaptureState();
-    dirtyBeforePlay_ = sceneDirty_;
-    playFixedTicks_ = 0;
-    mode_ = EditorMode::Playing;
-    ctx_->time.paused = false;
-    viewportDirty_ = true;
-    SetStatus("Modo Play ativo (edita cópia temporária)");
+  if (mode_ == EditorMode::Playing)
+    return;
+  if (pendingEdit_) {
+    pendingEdit_ = false;
+    CommitEdit();
+  }
+  gizmo_.Cancel();
+  playSnapshot_ = CaptureState();
+  dirtyBeforePlay_ = sceneDirty_;
+  playFixedTicks_ = 0;
+  mode_ = EditorMode::Playing;
+  ctx_->time.paused = false;
+  viewportDirty_ = true;
+  SetStatus("Modo Play ativo (edita cópia temporária)");
 }
 
 void EditorApp::StopPlay() {
-    if (mode_ != EditorMode::Playing) return;
-    mode_ = EditorMode::Editing;
-    ctx_->time.paused = false;
-    gizmo_.Cancel();
-    RestoreState(playSnapshot_, dirtyBeforePlay_);
-    playSnapshot_ = EditorState{};
-    SetStatus("Modo Play encerrado (cena restaurada)");
+  if (mode_ != EditorMode::Playing)
+    return;
+  mode_ = EditorMode::Editing;
+  ctx_->time.paused = false;
+  gizmo_.Cancel();
+  RestoreState(playSnapshot_, dirtyBeforePlay_);
+  playSnapshot_ = EditorState{};
+  SetStatus("Modo Play encerrado (cena restaurada)");
 }
 
 // ------------------------------------------------------------------ documento
 
 void EditorApp::NewScene() {
-    if (mode_ == EditorMode::Playing) StopPlay();
-    AutosaveIfNeeded(true);
-    scene_.Clear();
-    selected_ = Entity{};
-    scenePath_.clear();
-    undo_.Clear();
-    baseline_ = CaptureState();
-    sceneDirty_ = false;
-    viewportDirty_ = true;
-    modelsDirty_ = true;
+  if (mode_ == EditorMode::Playing)
+    StopPlay();
+  AutosaveIfNeeded(true);
+  scene_.Clear();
+  selected_ = Entity{};
+  scenePath_.clear();
+  undo_.Clear();
+  baseline_ = CaptureState();
+  sceneDirty_ = false;
+  viewportDirty_ = true;
+  modelsDirty_ = true;
 }
 
 fs::path EditorApp::AutosavePath() const {
-    return scenePath_.empty() ? projectDir_ / ".arcane" / "untitled.autosave" : WithSuffix(scenePath_, ".autosave");
+  return scenePath_.empty() ? projectDir_ / ".arcane" / "untitled.autosave"
+                            : WithSuffix(scenePath_, ".autosave");
 }
 
 void EditorApp::RemoveAutosave() {
-    std::error_code ec;
-    fs::remove(AutosavePath(), ec);
-    fs::remove(projectDir_ / ".arcane" / "untitled.autosave", ec);
+  std::error_code ec;
+  fs::remove(AutosavePath(), ec);
+  fs::remove(projectDir_ / ".arcane" / "untitled.autosave", ec);
 }
 
 void EditorApp::AutosaveIfNeeded(bool force) {
-    if (!sceneDirty_ || mode_ == EditorMode::Playing) return;
-    const double now = GetTime();
-    if (!force) {
-        if (now - lastAutosave_ < 60.0) return;
-        if (ImGui::GetCurrentContext() && ImGui::IsAnyItemActive()) return;
-    }
-    lastAutosave_ = now;
-    std::string err;
-    if (!engine::SceneSerializer::Save(scene_, types_, AutosavePath(), &err)) {
-        engine::CrashLog::Log("editor", ("autosave falhou: " + err).c_str());
-    }
+  if (!sceneDirty_ || mode_ == EditorMode::Playing)
+    return;
+  const double now = GetTime();
+  if (!force) {
+    if (now - lastAutosave_ < 60.0)
+      return;
+    if (ImGui::GetCurrentContext() && ImGui::IsAnyItemActive())
+      return;
+  }
+  lastAutosave_ = now;
+  std::string err;
+  if (!engine::SceneSerializer::Save(scene_, types_, AutosavePath(), &err)) {
+    engine::CrashLog::Log("editor", ("autosave falhou: " + err).c_str());
+  }
 }
 
-void EditorApp::OpenScene(const fs::path& absPath, bool fromAutosave) {
-    if (mode_ == EditorMode::Playing) StopPlay();
-    AutosaveIfNeeded(true);
+void EditorApp::OpenScene(const fs::path &absPath, bool fromAutosave) {
+  if (mode_ == EditorMode::Playing)
+    StopPlay();
+  AutosaveIfNeeded(true);
 
-    fs::path source = absPath;
-    if (fromAutosave) {
-        source = absPath.empty() ? projectDir_ / ".arcane" / "untitled.autosave" : WithSuffix(absPath, ".autosave");
+  fs::path source = absPath;
+  if (fromAutosave) {
+    source = absPath.empty() ? projectDir_ / ".arcane" / "untitled.autosave"
+                             : WithSuffix(absPath, ".autosave");
+  }
+
+  engine::SceneLoadResult res =
+      engine::SceneSerializer::Load(scene_, types_, source);
+  if (!res.ok) {
+    SetStatus("Falha ao abrir: " + res.error);
+    return;
+  }
+
+  scenePath_ = absPath;
+  selected_ = Entity{};
+  undo_.Clear();
+  baseline_ = CaptureState();
+  sceneDirty_ = fromAutosave;
+  viewportDirty_ = true;
+  modelsDirty_ = true;
+  SetStatus(res.warnings.empty()
+                ? "Cena aberta"
+                : "Cena aberta com " + std::to_string(res.warnings.size()) +
+                      " aviso(s)");
+
+  if (!fromAutosave && !absPath.empty()) {
+    std::error_code ec;
+    const fs::path as = WithSuffix(absPath, ".autosave");
+    if (fs::exists(as, ec) &&
+        fs::last_write_time(as, ec) > fs::last_write_time(absPath, ec)) {
+      recoveryPath_ = as;
+      recoveryTarget_ = absPath;
+      openRecovery_ = true;
     }
-
-    engine::SceneLoadResult res = engine::SceneSerializer::Load(scene_, types_, source);
-    if (!res.ok) {
-        SetStatus("Falha ao abrir: " + res.error);
-        return;
-    }
-
-    scenePath_ = absPath;
-    selected_ = Entity{};
-    undo_.Clear();
-    baseline_ = CaptureState();
-    sceneDirty_ = fromAutosave;
-    viewportDirty_ = true;
-    modelsDirty_ = true;
-    SetStatus(res.warnings.empty() ? "Cena aberta" : "Cena aberta com " + std::to_string(res.warnings.size()) + " aviso(s)");
-
-    if (!fromAutosave && !absPath.empty()) {
-        std::error_code ec;
-        const fs::path as = WithSuffix(absPath, ".autosave");
-        if (fs::exists(as, ec) && fs::last_write_time(as, ec) > fs::last_write_time(absPath, ec)) {
-            recoveryPath_ = as;
-            recoveryTarget_ = absPath;
-            openRecovery_ = true;
-        }
-    }
+  }
 }
 
-bool EditorApp::SaveScene(const fs::path& absPath) {
-    if (mode_ == EditorMode::Playing) {
-        SetStatus("Pare o modo Play antes de salvar");
-        return false;
-    }
-    fs::path target = absPath;
-    if (target.extension() != ".scene") target += ".scene";
+bool EditorApp::SaveScene(const fs::path &absPath) {
+  if (mode_ == EditorMode::Playing) {
+    SetStatus("Pare o modo Play antes de salvar");
+    return false;
+  }
+  fs::path target = absPath;
+  if (target.extension() != ".scene")
+    target += ".scene";
 
-    std::string err;
-    if (!engine::SceneSerializer::Save(scene_, types_, target, &err)) {
-        SetStatus("Falha ao salvar: " + err);
-        return false;
-    }
-    RemoveAutosave();
-    scenePath_ = target;
-    RemoveAutosave();
-    sceneDirty_ = false;
-    StartAssetScan();
-    SetStatus("Cena salva");
-    return true;
+  std::string err;
+  if (!engine::SceneSerializer::Save(scene_, types_, target, &err)) {
+    SetStatus("Falha ao salvar: " + err);
+    return false;
+  }
+  RemoveAutosave();
+  scenePath_ = target;
+  RemoveAutosave();
+  sceneDirty_ = false;
+  StartAssetScan();
+  SetStatus("Cena salva");
+  return true;
 }
 
 void EditorApp::SaveCurrentOrAskPath() {
-    if (mode_ == EditorMode::Playing) {
-        SetStatus("Pare o modo Play antes de salvar");
-        return;
-    }
-    if (pendingEdit_) {
-        pendingEdit_ = false;
-        CommitEdit();
-    }
-    if (scenePath_.empty()) openSaveAs_ = true;
-    else SaveScene(scenePath_);
+  if (mode_ == EditorMode::Playing) {
+    SetStatus("Pare o modo Play antes de salvar");
+    return;
+  }
+  if (pendingEdit_) {
+    pendingEdit_ = false;
+    CommitEdit();
+  }
+  if (scenePath_.empty())
+    openSaveAs_ = true;
+  else
+    SaveScene(scenePath_);
 }
 
 void EditorApp::UpdateWindowTitle() {
-    std::string title = "Arcane Editor - ";
-    title += scenePath_.empty() ? "sem título" : scenePath_.filename().string();
-    if (mode_ == EditorMode::Playing) title += " [PLAY]";
-    else if (sceneDirty_) title += "*";
-    if (title != lastTitle_) {
-        lastTitle_ = title;
-        SetWindowTitle(title.c_str());
-    }
+  std::string title = "Arcane Editor - ";
+  title += scenePath_.empty() ? "sem título" : scenePath_.filename().string();
+  if (mode_ == EditorMode::Playing)
+    title += " [PLAY]";
+  else if (sceneDirty_)
+    title += "*";
+  if (title != lastTitle_) {
+    lastTitle_ = title;
+    SetWindowTitle(title.c_str());
+  }
 }
 
-// ------------------------------------------------------------------ edição / undo
+// ------------------------------------------------------------------ edição /
+// undo
 
 int EditorApp::SelectionOrdinal() const {
-    if (!selected_.IsValid() || !scene_.IsAlive(selected_)) return -1;
-    int ordinal = 0;
-    int found = -1;
-    scene_.ForEachEntity([&](Entity e) {
-        if (e == selected_) found = ordinal;
-        ++ordinal;
-    });
-    return found;
+  if (!selected_.IsValid() || !scene_.IsAlive(selected_))
+    return -1;
+  int ordinal = 0;
+  int found = -1;
+  scene_.ForEachEntity([&](Entity e) {
+    if (e == selected_)
+      found = ordinal;
+    ++ordinal;
+  });
+  return found;
 }
 
 Entity EditorApp::EntityFromOrdinal(int ordinal) const {
-    if (ordinal < 0) return Entity{};
-    int i = 0;
-    Entity result;
-    scene_.ForEachEntity([&](Entity e) {
-        if (i++ == ordinal) result = e;
-    });
-    return result;
+  if (ordinal < 0)
+    return Entity{};
+  int i = 0;
+  Entity result;
+  scene_.ForEachEntity([&](Entity e) {
+    if (i++ == ordinal)
+      result = e;
+  });
+  return result;
 }
 
 EditorState EditorApp::CaptureState() const {
-    return EditorState{ engine::SceneSerializer::ToJson(scene_, types_, -1), SelectionOrdinal() };
+  return EditorState{engine::SceneSerializer::ToJson(scene_, types_, -1),
+                     SelectionOrdinal()};
 }
 
-void EditorApp::RestoreState(EditorState& state, bool markDirty) {
-    const engine::SceneLoadResult res = engine::SceneSerializer::FromJson(scene_, types_, state.json);
-    if (!res.ok) {
-        engine::CrashLog::Log("editor", ("restauração de estado falhou: " + res.error).c_str());
-        return;
-    }
-    selected_ = EntityFromOrdinal(state.selection);
-    baseline_ = state;
-    sceneDirty_ = markDirty;
-    viewportDirty_ = true;
-    modelsDirty_ = true;
+void EditorApp::RestoreState(EditorState &state, bool markDirty) {
+  const engine::SceneLoadResult res =
+      engine::SceneSerializer::FromJson(scene_, types_, state.json);
+  if (!res.ok) {
+    engine::CrashLog::Log(
+        "editor", ("restauração de estado falhou: " + res.error).c_str());
+    return;
+  }
+  selected_ = EntityFromOrdinal(state.selection);
+  baseline_ = state;
+  sceneDirty_ = markDirty;
+  viewportDirty_ = true;
+  modelsDirty_ = true;
 }
 
 void EditorApp::CommitEdit() {
-    if (mode_ == EditorMode::Playing) {
-        viewportDirty_ = true;
-        modelsDirty_ = true;
-        return;
-    }
-    EditorState now = CaptureState();
-    if (now.json == baseline_.json) {
-        baseline_.selection = now.selection;
-        return;
-    }
-    undo_.Push(baseline_);
-    baseline_ = std::move(now);
-    sceneDirty_ = true;
+  if (mode_ == EditorMode::Playing) {
     viewportDirty_ = true;
     modelsDirty_ = true;
+    return;
+  }
+  EditorState now = CaptureState();
+  if (now.json == baseline_.json) {
+    baseline_.selection = now.selection;
+    return;
+  }
+  undo_.Push(baseline_);
+  baseline_ = std::move(now);
+  sceneDirty_ = true;
+  viewportDirty_ = true;
+  modelsDirty_ = true;
 }
 
 void EditorApp::AfterWidget(bool changed) {
-    if (changed) {
-        if (mode_ == EditorMode::Editing) {
-            pendingEdit_ = true;
-            sceneDirty_ = true;
-        }
-        viewportDirty_ = true;
-        modelsDirty_ = true;
+  if (changed) {
+    if (mode_ == EditorMode::Editing) {
+      pendingEdit_ = true;
+      sceneDirty_ = true;
     }
+    viewportDirty_ = true;
+    modelsDirty_ = true;
+  }
 }
 
 void EditorApp::DoUndo() {
-    if (mode_ == EditorMode::Playing) return;
-    if (pendingEdit_) {
-        pendingEdit_ = false;
-        CommitEdit();
-    }
-    EditorState cur = baseline_;
-    if (undo_.Undo(cur)) RestoreState(cur);
+  if (mode_ == EditorMode::Playing)
+    return;
+  if (pendingEdit_) {
+    pendingEdit_ = false;
+    CommitEdit();
+  }
+  EditorState cur = baseline_;
+  if (undo_.Undo(cur))
+    RestoreState(cur);
 }
 
 void EditorApp::DoRedo() {
-    if (mode_ == EditorMode::Playing) return;
-    if (pendingEdit_) {
-        pendingEdit_ = false;
-        CommitEdit();
-    }
-    EditorState cur = baseline_;
-    if (undo_.Redo(cur)) RestoreState(cur);
+  if (mode_ == EditorMode::Playing)
+    return;
+  if (pendingEdit_) {
+    pendingEdit_ = false;
+    CommitEdit();
+  }
+  EditorState cur = baseline_;
+  if (undo_.Redo(cur))
+    RestoreState(cur);
 }
 
-Entity EditorApp::CreateEntity(const std::string& name, Entity parent) {
-    Entity e = scene_.Create(name);
-    scene_.Add<Transform3D>(e);
-    if (parent.IsValid() && scene_.IsAlive(parent)) scene_.SetParent(e, parent);
-    selected_ = e;
-    CommitEdit();
-    return e;
+Entity EditorApp::CreateEntity(const std::string &name, Entity parent) {
+  Entity e = scene_.Create(name);
+  scene_.Add<Transform3D>(e);
+  if (parent.IsValid() && scene_.IsAlive(parent))
+    scene_.SetParent(e, parent);
+  selected_ = e;
+  CommitEdit();
+  return e;
 }
 
 void EditorApp::DeleteSelected() {
-    if (!selected_.IsValid() || !scene_.IsAlive(selected_)) return;
-    gizmo_.Cancel();
-    scene_.Destroy(selected_);
-    scene_.FlushDestroyed();
-    selected_ = Entity{};
-    CommitEdit();
+  if (!selected_.IsValid() || !scene_.IsAlive(selected_))
+    return;
+  gizmo_.Cancel();
+  scene_.Destroy(selected_);
+  scene_.FlushDestroyed();
+  selected_ = Entity{};
+  CommitEdit();
 }
 
 void EditorApp::DuplicateSelected() {
-    if (!selected_.IsValid() || !scene_.IsAlive(selected_)) return;
-    const Entity src = selected_;
-    Entity copy = scene_.Create(scene_.Name(src) + " (cópia)");
-    const Entity parent = scene_.Parent(src);
-    if (parent.IsValid()) scene_.SetParent(copy, parent);
+  if (!selected_.IsValid() || !scene_.IsAlive(selected_))
+    return;
+  const Entity src = selected_;
+  Entity copy = scene_.Create(scene_.Name(src) + " (cópia)");
+  const Entity parent = scene_.Parent(src);
+  if (parent.IsValid())
+    scene_.SetParent(copy, parent);
 
-    // Copia todos os componentes registrados via TypeRegistry (agnóstico a tipos de jogo).
-    for (size_t i = 0; i < types_.Count(); ++i) {
-        const engine::TypeInfo& ti = types_.At(i);
-        const void* srcData = ti.getConst(scene_, src);
-        if (!srcData) continue;
-        void* dstData = ti.add(scene_, copy);
-        for (const engine::PropInfo& p : ti.props) {
-            switch (p.type) {
-                case engine::PropType::Bool:   p.As<bool>(dstData) = p.As<bool>(srcData); break;
-                case engine::PropType::Int:    p.As<int>(dstData) = p.As<int>(srcData); break;
-                case engine::PropType::Float:  p.As<float>(dstData) = p.As<float>(srcData); break;
-                case engine::PropType::Vec3:   p.As<Vector3>(dstData) = p.As<Vector3>(srcData); break;
-                case engine::PropType::Color:  p.As<::Color>(dstData) = p.As<::Color>(srcData); break;
-                case engine::PropType::String: p.As<std::string>(dstData) = p.As<std::string>(srcData); break;
-                case engine::PropType::Asset:  p.As<AssetGuid>(dstData) = p.As<AssetGuid>(srcData); break;
-            }
-        }
+  // Copia todos os componentes registrados via TypeRegistry (agnóstico a tipos
+  // de jogo).
+  for (size_t i = 0; i < types_.Count(); ++i) {
+    const engine::TypeInfo &ti = types_.At(i);
+    const void *srcData = ti.getConst(scene_, src);
+    if (!srcData)
+      continue;
+    void *dstData = ti.add(scene_, copy);
+    for (const engine::PropInfo &p : ti.props) {
+      switch (p.type) {
+      case engine::PropType::Bool:
+        p.As<bool>(dstData) = p.As<bool>(srcData);
+        break;
+      case engine::PropType::Int:
+        p.As<int>(dstData) = p.As<int>(srcData);
+        break;
+      case engine::PropType::Float:
+        p.As<float>(dstData) = p.As<float>(srcData);
+        break;
+      case engine::PropType::Vec3:
+        p.As<Vector3>(dstData) = p.As<Vector3>(srcData);
+        break;
+      case engine::PropType::Color:
+        p.As<::Color>(dstData) = p.As<::Color>(srcData);
+        break;
+      case engine::PropType::String:
+        p.As<std::string>(dstData) = p.As<std::string>(srcData);
+        break;
+      case engine::PropType::Asset:
+        p.As<AssetGuid>(dstData) = p.As<AssetGuid>(srcData);
+        break;
+      case engine::PropType::EntityRef:
+        p.As<Entity>(dstData) = p.As<Entity>(srcData);
+        break;
+      }
     }
-    if (Transform3D* t = scene_.Get<Transform3D>(copy)) {
-        t->position.x += 0.5f;
-    }
-    selected_ = copy;
-    CommitEdit();
+  }
+  if (Transform3D *t = scene_.Get<Transform3D>(copy)) {
+    t->position.x += 0.5f;
+  }
+  selected_ = copy;
+  CommitEdit();
 }
 
 Entity EditorApp::InstantiateModel(AssetGuid guid) {
-    const auto* entry = db_.Find(guid);
-    Entity e = scene_.Create(entry ? fs::path(entry->relPath).stem().string() : std::string("Modelo"));
-    Transform3D t;
-    const Vector3 f = CameraForward();
-    t.position = Vector3Add(camPos_, Vector3Scale(f, 6.0f));
-    scene_.Add<Transform3D>(e, t);
-    MeshRenderer mr;
-    mr.model = guid;
-    scene_.Add<MeshRenderer>(e, mr);
-    selected_ = e;
-    CommitEdit();
-    return e;
+  const auto *entry = db_.Find(guid);
+  Entity e = scene_.Create(entry ? fs::path(entry->relPath).stem().string()
+                                 : std::string("Modelo"));
+  Transform3D t;
+  const Vector3 f = CameraForward();
+  t.position = Vector3Add(camPos_, Vector3Scale(f, 6.0f));
+  scene_.Add<Transform3D>(e, t);
+  MeshRenderer mr;
+  mr.model = guid;
+  scene_.Add<MeshRenderer>(e, mr);
+  selected_ = e;
+  CommitEdit();
+  return e;
 }
 
-// ------------------------------------------------------------------ assets & hot reload
+Entity EditorApp::InstantiatePrefabAsset(AssetGuid guid, Entity parent,
+                                         bool placeInFrontOfCamera) {
+  const auto *entry = db_.Find(guid);
+  if (!entry) {
+    SetStatus("Prefab não encontrado no AssetDatabase");
+    return Entity{};
+  }
+  const fs::path absPath = assetsRoot_ / entry->relPath;
+  engine::PrefabInstantiateResult res =
+      engine::SceneSerializer::InstantiatePrefab(scene_, types_, absPath,
+                                                 parent, guid);
+  if (!res.ok) {
+    SetStatus("Falha ao instanciar prefab: " + res.error);
+    return Entity{};
+  }
 
-bool EditorApp::IsModelPath(const std::string& relPath) {
-    const std::string e = LowerExt(relPath);
-    return e == ".glb" || e == ".gltf" || e == ".obj" || e == ".iqm";
+  if (placeInFrontOfCamera && !parent.IsValid()) {
+    if (Transform3D *t = scene_.Get<Transform3D>(res.root)) {
+      t->position = Vector3Add(camPos_, Vector3Scale(CameraForward(), 6.0f));
+    }
+  }
+  selected_ = res.root;
+  CommitEdit();
+  SetStatus(res.warnings.empty()
+                ? "Prefab instanciado (" + std::to_string(res.entities) +
+                      " entidade(s))"
+                : "Prefab instanciado com " +
+                      std::to_string(res.warnings.size()) + " aviso(s)");
+  return res.root;
 }
 
-bool EditorApp::IsAudioPath(const std::string& relPath) {
-    const std::string e = LowerExt(relPath);
-    return e == ".wav" || e == ".ogg" || e == ".mp3" || e == ".flac";
+bool EditorApp::SaveEntityAsPrefab(Entity root, const fs::path &absPath) {
+  if (!scene_.IsAlive(root))
+    return false;
+  fs::path target = absPath;
+  if (target.extension() != ".prefab")
+    target += ".prefab";
+
+  std::string err;
+  if (!engine::SceneSerializer::SavePrefab(scene_, types_, root, target,
+                                           &err)) {
+    SetStatus("Falha ao salvar prefab: " + err);
+    return false;
+  }
+  StartAssetScan();
+  SetStatus("Prefab salvo: " + target.filename().string());
+  return true;
+}
+
+// ------------------------------------------------------------------ assets &
+// hot reload
+
+bool EditorApp::IsModelPath(const std::string &relPath) {
+  const std::string e = LowerExt(relPath);
+  return e == ".glb" || e == ".gltf" || e == ".obj" || e == ".iqm";
+}
+
+bool EditorApp::IsAudioPath(const std::string &relPath) {
+  const std::string e = LowerExt(relPath);
+  return e == ".wav" || e == ".ogg" || e == ".mp3" || e == ".flac";
 }
 
 void EditorApp::StartAssetScan() {
-    if (dbFuture_.valid()) return;
-    dbFuture_ = std::async(std::launch::async, [root = assetsRoot_] { return engine::AssetDatabase::Build(root); });
+  if (dbFuture_.valid())
+    return;
+  dbFuture_ = std::async(std::launch::async, [root = assetsRoot_] {
+    return engine::AssetDatabase::Build(root);
+  });
 }
 
 void EditorApp::PollAssetScan() {
-    if (!dbFuture_.valid()) return;
-    if (dbFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-    db_ = dbFuture_.get();
-    assetFilterDirty_ = true;
-    for (auto it = models_.begin(); it != models_.end();) {
-        it = it->second.valid ? std::next(it) : models_.erase(it);
-    }
-    modelsDirty_ = true;
-    viewportDirty_ = true;
+  if (!dbFuture_.valid())
+    return;
+  if (dbFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+    return;
+  db_ = dbFuture_.get();
+  assetFilterDirty_ = true;
+  for (auto it = models_.begin(); it != models_.end();) {
+    it = it->second.valid ? std::next(it) : models_.erase(it);
+  }
+  modelsDirty_ = true;
+  viewportDirty_ = true;
 }
 
 void EditorApp::PollAssetWatcher() {
-    if (watchFuture_.valid()) {
-        if (watchFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-        engine::AssetSnapshot next = watchFuture_.get();
-        if (watchInitialized_) {
-            const engine::AssetChanges diff = engine::AssetWatcher::Diff(watchSnap_, next);
-            if (!diff.Empty()) {
-                if (!diff.added.empty() || !diff.removed.empty()) StartAssetScan();
-                for (const std::string& rel : diff.modified) {
-                    ReloadModelByRelPath(rel);
-                    if (preview_.relPath == rel) SelectAssetForPreview(preview_.guid);
-                }
-                if (!diff.modified.empty()) {
-                    SetStatus("Hot reload: " + diff.modified.front() +
-                              (diff.modified.size() > 1 ? " (+" + std::to_string(diff.modified.size() - 1) + ")" : ""));
-                }
-            }
+  if (watchFuture_.valid()) {
+    if (watchFuture_.wait_for(std::chrono::seconds(0)) !=
+        std::future_status::ready)
+      return;
+    engine::AssetSnapshot next = watchFuture_.get();
+    if (watchInitialized_) {
+      const engine::AssetChanges diff =
+          engine::AssetWatcher::Diff(watchSnap_, next);
+      if (!diff.Empty()) {
+        if (!diff.added.empty() || !diff.removed.empty())
+          StartAssetScan();
+        for (const std::string &rel : diff.modified) {
+          ReloadModelByRelPath(rel);
+          if (preview_.relPath == rel)
+            SelectAssetForPreview(preview_.guid);
         }
-        watchSnap_ = std::move(next);
-        watchInitialized_ = true;
-        return;
+        if (!diff.modified.empty()) {
+          SetStatus(
+              "Hot reload: " + diff.modified.front() +
+              (diff.modified.size() > 1
+                   ? " (+" + std::to_string(diff.modified.size() - 1) + ")"
+                   : ""));
+        }
+      }
     }
+    watchSnap_ = std::move(next);
+    watchInitialized_ = true;
+    return;
+  }
 
-    const double now = GetTime();
-    if (now - lastWatchScan_ >= kWatchIntervalSec) {
-        lastWatchScan_ = now;
-        watchFuture_ = std::async(std::launch::async, [root = assetsRoot_] { return engine::AssetWatcher::Scan(root); });
-    }
+  const double now = GetTime();
+  if (now - lastWatchScan_ >= kWatchIntervalSec) {
+    lastWatchScan_ = now;
+    watchFuture_ = std::async(std::launch::async, [root = assetsRoot_] {
+      return engine::AssetWatcher::Scan(root);
+    });
+  }
 }
 
 void EditorApp::PollDroppedFiles() {
-    if (!IsFileDropped()) return;
-    FilePathList dropped = LoadDroppedFiles();
-    std::vector<fs::path> files;
-    files.reserve(dropped.count);
-    for (unsigned int i = 0; i < dropped.count; ++i) {
-        if (dropped.paths[i] && dropped.paths[i][0] != '\0') {
-            files.emplace_back(dropped.paths[i]);
-        }
+  if (!IsFileDropped())
+    return;
+  FilePathList dropped = LoadDroppedFiles();
+  std::vector<fs::path> files;
+  files.reserve(dropped.count);
+  for (unsigned int i = 0; i < dropped.count; ++i) {
+    if (dropped.paths[i] && dropped.paths[i][0] != '\0') {
+      files.emplace_back(dropped.paths[i]);
     }
-    UnloadDroppedFiles(dropped);
-    if (!files.empty()) ImportAssetFiles(std::move(files));
+  }
+  UnloadDroppedFiles(dropped);
+  if (!files.empty())
+    ImportAssetFiles(std::move(files));
 }
 
 void EditorApp::OpenImportDialog() {
-    if (importFuture_.valid()) return;
-    const char* pattern = "*.glb;*.gltf;*.obj;*.iqm;*.png;*.jpg;*.jpeg;*.tga;*.bmp;*.wav;*.ogg;*.mp3;*.flac;*.ttf;*.otf;*.fs;*.vs;*.glsl;*.scene";
-    std::vector<fs::path> chosen = engine::OpenFileDialog("Importar Assets para o Projeto", "Assets suportados", pattern, true);
-    if (!chosen.empty()) ImportAssetFiles(std::move(chosen));
+  if (importFuture_.valid())
+    return;
+  const char *pattern =
+      "*.glb;*.gltf;*.obj;*.iqm;*.png;*.jpg;*.jpeg;*.tga;*.bmp;*.wav;*.ogg;*."
+      "mp3;*.flac;*.ttf;*.otf;*.fs;*.vs;*.glsl;*.scene;*.prefab";
+  std::vector<fs::path> chosen = engine::OpenFileDialog(
+      "Importar Assets para o Projeto", "Assets suportados", pattern, true);
+  if (!chosen.empty())
+    ImportAssetFiles(std::move(chosen));
 }
 
 void EditorApp::ImportAssetFiles(std::vector<fs::path> files) {
-    if (files.empty()) return;
-    if (importFuture_.valid()) {
-        SetStatus("Aguarde a importação em andamento terminar");
-        return;
-    }
+  if (files.empty())
+    return;
+  if (importFuture_.valid()) {
+    SetStatus("Aguarde a importação em andamento terminar");
+    return;
+  }
 
-    SetStatus("Importando " + std::to_string(files.size()) + " arquivo(s)...");
-    importFuture_ = std::async(std::launch::async, [root = assetsRoot_, curFolder = currentFolder_, list = std::move(files)]() -> ImportResult {
+  SetStatus("Importando " + std::to_string(files.size()) + " arquivo(s)...");
+  importFuture_ = std::async(
+      std::launch::async,
+      [root = assetsRoot_, curFolder = currentFolder_,
+       list = std::move(files)]() -> ImportResult {
         ImportResult res;
         std::error_code ec;
         const fs::path canonRoot = fs::weakly_canonical(root, ec);
 
-        auto categoryFolder = [](const fs::path& ext) -> const char* {
-            std::string e = ext.string();
-            std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (e == ".glb" || e == ".gltf" || e == ".obj" || e == ".iqm") return "models";
-            if (e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".tga" || e == ".bmp") return "textures";
-            if (e == ".wav" || e == ".ogg" || e == ".mp3" || e == ".flac") return "audio";
-            if (e == ".ttf" || e == ".otf") return "fonts";
-            if (e == ".fs" || e == ".vs" || e == ".glsl") return "shaders";
-            if (e == ".scene") return "scenes";
-            return "";
+        auto categoryFolder = [](const fs::path &ext) -> const char * {
+          std::string e = ext.string();
+          std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+          });
+          if (e == ".glb" || e == ".gltf" || e == ".obj" || e == ".iqm")
+            return "models";
+          if (e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".tga" ||
+              e == ".bmp")
+            return "textures";
+          if (e == ".wav" || e == ".ogg" || e == ".mp3" || e == ".flac")
+            return "audio";
+          if (e == ".ttf" || e == ".otf")
+            return "fonts";
+          if (e == ".fs" || e == ".vs" || e == ".glsl")
+            return "shaders";
+          if (e == ".scene")
+            return "scenes";
+          if (e == ".prefab")
+            return "prefabs";
+          return "";
         };
 
-        auto isInsideRoot = [&](const fs::path& p) -> bool {
-            const fs::path cp = fs::weakly_canonical(p, ec);
-            if (ec) return false;
-            const auto rel = fs::relative(cp, canonRoot, ec);
-            return !ec && !rel.empty() && rel.native().rfind(L"..", 0) != 0;
+        auto isInsideRoot = [&](const fs::path &p) -> bool {
+          const fs::path cp = fs::weakly_canonical(p, ec);
+          if (ec)
+            return false;
+          const auto rel = fs::relative(cp, canonRoot, ec);
+          return !ec && !rel.empty() && rel.native().rfind(L"..", 0) != 0;
         };
 
-        // Copia dependências externas referenciadas por .gltf (buffers .bin e imagens) preservando caminhos relativos.
-        auto copyGltfDependencies = [&](const fs::path& srcGltf, const fs::path& dstDir) {
-            std::string text;
-            if (!engine::ReadFileToString(srcGltf, text)) return;
-            nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
-            if (j.is_discarded() || !j.is_object()) return;
+        // Copia dependências externas referenciadas por .gltf (buffers .bin e
+        // imagens) preservando caminhos relativos.
+        auto copyGltfDependencies = [&](const fs::path &srcGltf,
+                                        const fs::path &dstDir) {
+          std::string text;
+          if (!engine::ReadFileToString(srcGltf, text))
+            return;
+          nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
+          if (j.is_discarded() || !j.is_object())
+            return;
 
-            const fs::path srcDir = srcGltf.parent_path();
-            auto copyUriList = [&](const char* key) {
-                auto it = j.find(key);
-                if (it == j.end() || !it->is_array()) return;
-                for (const auto& item : *it) {
-                    if (!item.is_object()) continue;
-                    auto uit = item.find("uri");
-                    if (uit == item.end() || !uit->is_string()) continue;
-                    const std::string uri = uit->get<std::string>();
-                    if (uri.empty() || uri.rfind("data:", 0) == 0) continue;
-                    const fs::path rel(uri);
-                    if (rel.is_absolute()) continue;
-                    const fs::path depSrc = srcDir / rel;
-                    if (!fs::is_regular_file(depSrc, ec)) continue;
-                    const fs::path depDst = dstDir / rel;
-                    fs::create_directories(depDst.parent_path(), ec);
-                    ec.clear();
-                    fs::copy_file(depSrc, depDst, fs::copy_options::overwrite_existing, ec);
-                }
-            };
-            copyUriList("buffers");
-            copyUriList("images");
-        };
-
-        for (const fs::path& src : list) {
-            if (!fs::is_regular_file(src, ec) || !engine::AssetDatabase::IsAssetExtension(src.extension())) {
-                ++res.skipped;
+          const fs::path srcDir = srcGltf.parent_path();
+          auto copyUriList = [&](const char *key) {
+            auto it = j.find(key);
+            if (it == j.end() || !it->is_array())
+              return;
+            for (const auto &item : *it) {
+              if (!item.is_object())
                 continue;
+              auto uit = item.find("uri");
+              if (uit == item.end() || !uit->is_string())
+                continue;
+              const std::string uri = uit->get<std::string>();
+              if (uri.empty() || uri.rfind("data:", 0) == 0)
+                continue;
+              const fs::path rel(uri);
+              if (rel.is_absolute())
+                continue;
+              const fs::path depSrc = srcDir / rel;
+              if (!fs::is_regular_file(depSrc, ec))
+                continue;
+              const fs::path depDst = dstDir / rel;
+              fs::create_directories(depDst.parent_path(), ec);
+              ec.clear();
+              fs::copy_file(depSrc, depDst,
+                            fs::copy_options::overwrite_existing, ec);
             }
-            if (isInsideRoot(src)) {
-                ++res.imported;
-                continue; // já está em assets/: não duplica
+          };
+          copyUriList("buffers");
+          copyUriList("images");
+        };
+
+        for (const fs::path &src : list) {
+          if (!fs::is_regular_file(src, ec) ||
+              !engine::AssetDatabase::IsAssetExtension(src.extension())) {
+            ++res.skipped;
+            continue;
+          }
+          if (isInsideRoot(src)) {
+            ++res.imported;
+            continue; // já está em assets/: não duplica
+          }
+
+          std::string extLower = src.extension().string();
+          std::transform(extLower.begin(), extLower.end(), extLower.begin(),
+                         [](unsigned char c) {
+                           return static_cast<char>(std::tolower(c));
+                         });
+
+          const std::string stem = src.stem().string();
+          const std::string ext = src.extension().string();
+
+          // Se o usuário estiver dentro de uma pasta personalizada, importa
+          // nela; na raiz, organiza por categoria.
+          fs::path destDir = curFolder.empty()
+                                 ? (root / categoryFolder(src.extension()))
+                                 : (root / curFolder);
+          if (extLower == ".gltf")
+            destDir /= stem;
+          fs::create_directories(destDir, ec);
+
+          fs::path dst = destDir / (stem + ext);
+          if (extLower != ".gltf") {
+            for (int n = 1; fs::exists(dst, ec) && n < 1000; ++n) {
+              dst = destDir / (stem + "_" + std::to_string(n) + ext);
             }
+          }
 
-            std::string extLower = src.extension().string();
-            std::transform(extLower.begin(), extLower.end(), extLower.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-            const std::string stem = src.stem().string();
-            const std::string ext = src.extension().string();
-
-            // Se o usuário estiver dentro de uma pasta personalizada, importa nela; na raiz, organiza por categoria.
-            fs::path destDir = curFolder.empty() ? (root / categoryFolder(src.extension())) : (root / curFolder);
-            if (extLower == ".gltf") destDir /= stem;
-            fs::create_directories(destDir, ec);
-
-            fs::path dst = destDir / (stem + ext);
-            if (extLower != ".gltf") {
-                for (int n = 1; fs::exists(dst, ec) && n < 1000; ++n) {
-                    dst = destDir / (stem + "_" + std::to_string(n) + ext);
-                }
-            }
-
-            ec.clear();
-            const auto opts = (extLower == ".gltf") ? fs::copy_options::overwrite_existing : fs::copy_options::none;
-            fs::copy_file(src, dst, opts, ec);
-            if (ec) {
-                ++res.failed;
-            } else {
-                if (extLower == ".gltf") copyGltfDependencies(src, destDir);
-                ++res.imported;
-            }
+          ec.clear();
+          const auto opts = (extLower == ".gltf")
+                                ? fs::copy_options::overwrite_existing
+                                : fs::copy_options::none;
+          fs::copy_file(src, dst, opts, ec);
+          if (ec) {
+            ++res.failed;
+          } else {
+            if (extLower == ".gltf")
+              copyGltfDependencies(src, destDir);
+            ++res.imported;
+          }
         }
         return res;
-    });
+      });
 }
 
 void EditorApp::PollAssetImport() {
-    if (!importFuture_.valid()) return;
-    if (importFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-    const ImportResult res = importFuture_.get();
-    if (res.imported > 0) StartAssetScan();
-
-    std::string msg;
-    if (res.imported > 0) msg = "Importado(s) " + std::to_string(res.imported) + " asset(s)";
-    if (res.skipped > 0) msg += (msg.empty() ? "" : " | ") + std::to_string(res.skipped) + " ignorado(s)";
-    if (res.failed > 0) msg += (msg.empty() ? "" : " | ") + std::to_string(res.failed) + " falha(s)";
-    if (!msg.empty()) SetStatus(std::move(msg));
-}
-
-bool EditorApp::CreateAssetFolder(const std::string& parentRel, const std::string& folderName) {
-    if (folderName.empty() || folderName.find('/') != std::string::npos || folderName.find('\\') != std::string::npos ||
-        folderName == "." || folderName == "..") {
-        SetStatus("Nome de pasta inválido");
-        return false;
-    }
-    const fs::path target = parentRel.empty() ? (assetsRoot_ / folderName) : (assetsRoot_ / parentRel / folderName);
-    std::error_code ec;
-    if (!fs::create_directories(target, ec) && ec) {
-        SetStatus("Falha ao criar pasta");
-        return false;
-    }
-    assetFilterDirty_ = true;
-    SetStatus("Pasta criada: " + folderName);
-    return true;
-}
-
-bool EditorApp::MoveAssetToFolder(AssetGuid guid, const std::string& targetFolderRel) {
-    const auto* entry = db_.Find(guid);
-    if (!entry) return false;
-
-    const fs::path srcFile = assetsRoot_ / entry->relPath;
-    const fs::path targetDir = targetFolderRel.empty() ? assetsRoot_ : (assetsRoot_ / targetFolderRel);
-    std::error_code ec;
-    fs::create_directories(targetDir, ec);
-
-    // Se for um .gltf dentro de uma pasta bundle dedicada (ex: models/Hero/Hero.gltf), move a pasta inteira com .bin e texturas!
-    const std::string ext = LowerExt(entry->relPath);
-    const fs::path parentDir = srcFile.parent_path();
-    const bool isGltfBundle = (ext == ".gltf") && (parentDir != assetsRoot_) &&
-                              (parentDir.filename() == srcFile.stem());
-
-    if (isGltfBundle) {
-        const fs::path dstBundle = targetDir / parentDir.filename();
-        if (fs::weakly_canonical(parentDir, ec) == fs::weakly_canonical(dstBundle, ec)) return false;
-        if (fs::exists(dstBundle, ec)) {
-            SetStatus("Já existe uma pasta com esse nome no destino");
-            return false;
-        }
-        fs::rename(parentDir, dstBundle, ec);
-        if (ec) {
-            SetStatus("Não foi possível mover o pacote glTF");
-            return false;
-        }
-    } else {
-        const fs::path dstFile = targetDir / srcFile.filename();
-        if (fs::weakly_canonical(srcFile, ec) == fs::weakly_canonical(dstFile, ec)) return false;
-        if (fs::exists(dstFile, ec)) {
-            SetStatus("Já existe um arquivo com esse nome no destino");
-            return false;
-        }
-        fs::rename(srcFile, dstFile, ec);
-        if (ec) {
-            SetStatus("Não foi possível mover o arquivo");
-            return false;
-        }
-        // Move o .meta junto para preservar o GUID em todas as cenas!
-        const fs::path srcMeta = WithSuffix(srcFile, ".meta");
-        const fs::path dstMeta = WithSuffix(dstFile, ".meta");
-        if (fs::exists(srcMeta, ec)) {
-            ec.clear();
-            fs::rename(srcMeta, dstMeta, ec);
-        }
-    }
-
+  if (!importFuture_.valid())
+    return;
+  if (importFuture_.wait_for(std::chrono::seconds(0)) !=
+      std::future_status::ready)
+    return;
+  const ImportResult res = importFuture_.get();
+  if (res.imported > 0)
     StartAssetScan();
-    SetStatus("Asset movido para " + (targetFolderRel.empty() ? std::string("assets/") : targetFolderRel));
-    return true;
+
+  std::string msg;
+  if (res.imported > 0)
+    msg = "Importado(s) " + std::to_string(res.imported) + " asset(s)";
+  if (res.skipped > 0)
+    msg += (msg.empty() ? "" : " | ") + std::to_string(res.skipped) +
+           " ignorado(s)";
+  if (res.failed > 0)
+    msg +=
+        (msg.empty() ? "" : " | ") + std::to_string(res.failed) + " falha(s)";
+  if (!msg.empty())
+    SetStatus(std::move(msg));
+}
+
+bool EditorApp::CreateAssetFolder(const std::string &parentRel,
+                                  const std::string &folderName) {
+  if (folderName.empty() || folderName.find('/') != std::string::npos ||
+      folderName.find('\\') != std::string::npos || folderName == "." ||
+      folderName == "..") {
+    SetStatus("Nome de pasta inválido");
+    return false;
+  }
+  const fs::path target = parentRel.empty()
+                              ? (assetsRoot_ / folderName)
+                              : (assetsRoot_ / parentRel / folderName);
+  std::error_code ec;
+  if (!fs::create_directories(target, ec) && ec) {
+    SetStatus("Falha ao criar pasta");
+    return false;
+  }
+  assetFilterDirty_ = true;
+  SetStatus("Pasta criada: " + folderName);
+  return true;
+}
+
+bool EditorApp::MoveAssetToFolder(AssetGuid guid,
+                                  const std::string &targetFolderRel) {
+  const auto *entry = db_.Find(guid);
+  if (!entry)
+    return false;
+
+  const fs::path srcFile = assetsRoot_ / entry->relPath;
+  const fs::path targetDir =
+      targetFolderRel.empty() ? assetsRoot_ : (assetsRoot_ / targetFolderRel);
+  std::error_code ec;
+  fs::create_directories(targetDir, ec);
+
+  // Se for um .gltf dentro de uma pasta bundle dedicada (ex:
+  // models/Hero/Hero.gltf), move a pasta inteira com .bin e texturas!
+  const std::string ext = LowerExt(entry->relPath);
+  const fs::path parentDir = srcFile.parent_path();
+  const bool isGltfBundle = (ext == ".gltf") && (parentDir != assetsRoot_) &&
+                            (parentDir.filename() == srcFile.stem());
+
+  if (isGltfBundle) {
+    const fs::path dstBundle = targetDir / parentDir.filename();
+    if (fs::weakly_canonical(parentDir, ec) ==
+        fs::weakly_canonical(dstBundle, ec))
+      return false;
+    if (fs::exists(dstBundle, ec)) {
+      SetStatus("Já existe uma pasta com esse nome no destino");
+      return false;
+    }
+    fs::rename(parentDir, dstBundle, ec);
+    if (ec) {
+      SetStatus("Não foi possível mover o pacote glTF");
+      return false;
+    }
+  } else {
+    const fs::path dstFile = targetDir / srcFile.filename();
+    if (fs::weakly_canonical(srcFile, ec) == fs::weakly_canonical(dstFile, ec))
+      return false;
+    if (fs::exists(dstFile, ec)) {
+      SetStatus("Já existe um arquivo com esse nome no destino");
+      return false;
+    }
+    fs::rename(srcFile, dstFile, ec);
+    if (ec) {
+      SetStatus("Não foi possível mover o arquivo");
+      return false;
+    }
+    // Move o .meta junto para preservar o GUID em todas as cenas!
+    const fs::path srcMeta = WithSuffix(srcFile, ".meta");
+    const fs::path dstMeta = WithSuffix(dstFile, ".meta");
+    if (fs::exists(srcMeta, ec)) {
+      ec.clear();
+      fs::rename(srcMeta, dstMeta, ec);
+    }
+  }
+
+  StartAssetScan();
+  SetStatus("Asset movido para " + (targetFolderRel.empty()
+                                        ? std::string("assets/")
+                                        : targetFolderRel));
+  return true;
+}
+
+bool EditorApp::RenameAsset(AssetGuid guid, const std::string &newName) {
+  if (newName.empty() || newName.find('/') != std::string::npos ||
+      newName.find('\\') != std::string::npos || newName == "." ||
+      newName == "..") {
+    SetStatus("Nome inválido");
+    return false;
+  }
+  const auto *entry = db_.Find(guid);
+  if (!entry)
+    return false;
+
+  const fs::path srcFile = assetsRoot_ / entry->relPath;
+  const std::string ext = srcFile.extension().string();
+  const std::string extLower = LowerExt(entry->relPath);
+  const fs::path parentDir = srcFile.parent_path();
+  const bool isGltfBundle = (extLower == ".gltf") &&
+                            (parentDir != assetsRoot_) &&
+                            (parentDir.filename() == srcFile.stem());
+
+  // Mantém a extensão original se o usuário digitou apenas o nome base.
+  std::string finalStem = newName;
+  if (fs::path(newName).extension() == ext) {
+    finalStem = fs::path(newName).stem().string();
+  }
+  if (finalStem.empty()) {
+    SetStatus("Nome inválido");
+    return false;
+  }
+
+  if (preview_.guid == guid)
+    StopAudioPreview();
+  auto mit = models_.find(guid.value);
+  if (mit != models_.end()) {
+    if (mit->second.handle.IsValid())
+      ctx_->assets.Release(mit->second.handle);
+    models_.erase(mit);
+  }
+
+  std::error_code ec;
+  if (isGltfBundle) {
+    const fs::path dstBundle = parentDir.parent_path() / finalStem;
+    if (fs::exists(dstBundle, ec)) {
+      SetStatus("Já existe um pacote com esse nome");
+      return false;
+    }
+    const fs::path renamedGltf = parentDir / (finalStem + ext);
+    fs::rename(srcFile, renamedGltf, ec);
+    if (ec) {
+      SetStatus("Falha ao renomear .gltf");
+      return false;
+    }
+    const fs::path srcMeta = WithSuffix(srcFile, ".meta");
+    if (fs::exists(srcMeta, ec)) {
+      ec.clear();
+      fs::rename(srcMeta, WithSuffix(renamedGltf, ".meta"), ec);
+    }
+    ec.clear();
+    fs::rename(parentDir, dstBundle, ec);
+    if (ec) {
+      SetStatus("Falha ao renomear pasta do pacote glTF");
+      return false;
+    }
+  } else {
+    const fs::path dstFile = parentDir / (finalStem + ext);
+    if (fs::exists(dstFile, ec)) {
+      SetStatus("Já existe um arquivo com esse nome");
+      return false;
+    }
+    fs::rename(srcFile, dstFile, ec);
+    if (ec) {
+      SetStatus("Falha ao renomear arquivo");
+      return false;
+    }
+    const fs::path srcMeta = WithSuffix(srcFile, ".meta");
+    if (fs::exists(srcMeta, ec)) {
+      ec.clear();
+      fs::rename(srcMeta, WithSuffix(dstFile, ".meta"), ec);
+    }
+  }
+
+  modelsDirty_ = true;
+  StartAssetScan();
+  SetStatus("Asset renomeado para " + finalStem + ext);
+  return true;
+}
+
+bool EditorApp::DeleteAsset(AssetGuid guid) {
+  const auto *entry = db_.Find(guid);
+  if (!entry)
+    return false;
+
+  if (preview_.guid == guid) {
+    StopAudioPreview();
+    preview_ = AssetPreviewState{};
+  }
+  auto mit = models_.find(guid.value);
+  if (mit != models_.end()) {
+    if (mit->second.handle.IsValid())
+      ctx_->assets.Release(mit->second.handle);
+    models_.erase(mit);
+  }
+
+  const fs::path srcFile = assetsRoot_ / entry->relPath;
+  const std::string extLower = LowerExt(entry->relPath);
+  const fs::path parentDir = srcFile.parent_path();
+  const bool isGltfBundle = (extLower == ".gltf") &&
+                            (parentDir != assetsRoot_) &&
+                            (parentDir.filename() == srcFile.stem());
+
+  std::error_code ec;
+  if (isGltfBundle) {
+    fs::remove_all(parentDir, ec);
+    if (ec) {
+      SetStatus("Falha ao deletar pacote glTF");
+      return false;
+    }
+  } else {
+    fs::remove(srcFile, ec);
+    if (ec) {
+      SetStatus("Falha ao deletar arquivo");
+      return false;
+    }
+    ec.clear();
+    fs::remove(WithSuffix(srcFile, ".meta"), ec);
+  }
+
+  viewportDirty_ = true;
+  modelsDirty_ = true;
+  StartAssetScan();
+  SetStatus("Asset deletado");
+  return true;
+}
+
+bool EditorApp::RenameAssetFolder(const std::string &folderRel,
+                                  const std::string &newName) {
+  if (folderRel.empty() || newName.empty() ||
+      newName.find('/') != std::string::npos ||
+      newName.find('\\') != std::string::npos || newName == "." ||
+      newName == "..") {
+    SetStatus("Nome de pasta inválido");
+    return false;
+  }
+  const fs::path srcDir = assetsRoot_ / folderRel;
+  const fs::path dstDir = srcDir.parent_path() / newName;
+  std::error_code ec;
+  if (fs::exists(dstDir, ec)) {
+    SetStatus("Já existe uma pasta com esse nome");
+    return false;
+  }
+  StopAudioPreview();
+  fs::rename(srcDir, dstDir, ec);
+  if (ec) {
+    SetStatus("Falha ao renomear pasta");
+    return false;
+  }
+
+  const std::string newRel =
+      fs::relative(dstDir, assetsRoot_, ec).generic_string();
+  if (!ec) {
+    if (currentFolder_ == folderRel)
+      currentFolder_ = newRel;
+    else if (currentFolder_.rfind(folderRel + "/", 0) == 0) {
+      currentFolder_ = newRel + currentFolder_.substr(folderRel.size());
+    }
+  }
+  StartAssetScan();
+  SetStatus("Pasta renomeada para " + newName);
+  return true;
+}
+
+bool EditorApp::DeleteAssetFolder(const std::string &folderRel) {
+  if (folderRel.empty())
+    return false;
+  StopAudioPreview();
+  preview_ = AssetPreviewState{};
+  ReleaseAllModels();
+
+  std::error_code ec;
+  fs::remove_all(assetsRoot_ / folderRel, ec);
+  if (ec) {
+    SetStatus("Falha ao deletar pasta");
+    modelsDirty_ = true;
+    return false;
+  }
+
+  if (currentFolder_ == folderRel ||
+      currentFolder_.rfind(folderRel + "/", 0) == 0) {
+    currentFolder_ = fs::path(folderRel).parent_path().generic_string();
+  }
+  modelsDirty_ = true;
+  viewportDirty_ = true;
+  StartAssetScan();
+  SetStatus("Pasta deletada");
+  return true;
 }
 
 void EditorApp::ReleaseAllModels() {
-    if (!ctx_) return;
-    for (auto& [_, mi] : models_) {
-        if (mi.handle.IsValid()) ctx_->assets.Release(mi.handle);
-    }
-    models_.clear();
+  if (!ctx_)
+    return;
+  for (auto &[_, mi] : models_) {
+    if (mi.handle.IsValid())
+      ctx_->assets.Release(mi.handle);
+  }
+  models_.clear();
 }
 
-void EditorApp::ReloadModelByRelPath(const std::string& relPath) {
-    if (!IsModelPath(relPath)) return;
-    const AssetGuid guid = db_.GuidOf(relPath);
-    if (!guid.IsValid()) return;
-    auto it = models_.find(guid.value);
-    if (it == models_.end()) return;
-    if (it->second.handle.IsValid()) ctx_->assets.Release(it->second.handle);
-    models_.erase(it);
-    modelsDirty_ = true;
-    viewportDirty_ = true;
+void EditorApp::ReloadModelByRelPath(const std::string &relPath) {
+  if (!IsModelPath(relPath))
+    return;
+  const AssetGuid guid = db_.GuidOf(relPath);
+  if (!guid.IsValid())
+    return;
+  auto it = models_.find(guid.value);
+  if (it == models_.end())
+    return;
+  if (it->second.handle.IsValid())
+    ctx_->assets.Release(it->second.handle);
+  models_.erase(it);
+  modelsDirty_ = true;
+  viewportDirty_ = true;
 }
 
 void EditorApp::EnsureModelsLoaded() {
-    modelsDirty_ = false;
-    const bool scanPending = dbFuture_.valid();
-    scene_.ForEach<MeshRenderer>([&](Entity, MeshRenderer& mr) {
-        if (!mr.model.IsValid() || models_.count(mr.model.value) != 0) return;
-        const auto* entry = db_.Find(mr.model);
-        if (!entry) {
-            if (scanPending) modelsDirty_ = true;
-            else models_[mr.model.value] = ModelInfo{};
-            return;
-        }
-        ModelInfo info;
-        const std::string abs = (assetsRoot_ / entry->relPath).string();
-        info.handle = ctx_->renderer.LoadStaticModel(abs.c_str());
-        if (info.handle.IsValid()) {
-            if (Model* m = ctx_->assets.GetModel(info.handle)) {
-                info.bounds = GetModelBoundingBox(*m);
-                info.meshCount = m->meshCount;
-                info.materialCount = m->materialCount;
-                for (int i = 0; i < m->meshCount; ++i) info.triangleCount += m->meshes[i].triangleCount;
-                const Vector3 a = info.bounds.min;
-                const Vector3 b = info.bounds.max;
-                const float mx = std::max(std::fabs(a.x), std::fabs(b.x));
-                const float my = std::max(std::fabs(a.y), std::fabs(b.y));
-                const float mz = std::max(std::fabs(a.z), std::fabs(b.z));
-                info.pivotRadius = std::sqrt(mx * mx + my * my + mz * mz);
-                info.valid = true;
-            }
-        }
-        if (!info.valid) {
-            engine::CrashLog::Log("editor", ("não foi possível carregar o modelo: " + abs).c_str());
-        }
-        models_[mr.model.value] = info;
-    });
+  modelsDirty_ = false;
+  const bool scanPending = dbFuture_.valid();
+  scene_.ForEach<MeshRenderer>([&](Entity, MeshRenderer &mr) {
+    if (!mr.model.IsValid() || models_.count(mr.model.value) != 0)
+      return;
+    const auto *entry = db_.Find(mr.model);
+    if (!entry) {
+      if (scanPending)
+        modelsDirty_ = true;
+      else
+        models_[mr.model.value] = ModelInfo{};
+      return;
+    }
+    ModelInfo info;
+    const std::string abs = (assetsRoot_ / entry->relPath).string();
+    info.handle = ctx_->renderer.LoadStaticModel(abs.c_str());
+    if (info.handle.IsValid()) {
+      if (Model *m = ctx_->assets.GetModel(info.handle)) {
+        info.bounds = GetModelBoundingBox(*m);
+        info.meshCount = m->meshCount;
+        info.materialCount = m->materialCount;
+        for (int i = 0; i < m->meshCount; ++i)
+          info.triangleCount += m->meshes[i].triangleCount;
+        const Vector3 a = info.bounds.min;
+        const Vector3 b = info.bounds.max;
+        const float mx = std::max(std::fabs(a.x), std::fabs(b.x));
+        const float my = std::max(std::fabs(a.y), std::fabs(b.y));
+        const float mz = std::max(std::fabs(a.z), std::fabs(b.z));
+        info.pivotRadius = std::sqrt(mx * mx + my * my + mz * mz);
+        info.valid = true;
+      }
+    }
+    if (!info.valid) {
+      engine::CrashLog::Log(
+          "editor", ("não foi possível carregar o modelo: " + abs).c_str());
+    }
+    models_[mr.model.value] = info;
+  });
 }
 
-const EditorApp::ModelInfo* EditorApp::GetModelInfo(AssetGuid guid) const {
-    auto it = models_.find(guid.value);
-    return (it != models_.end() && it->second.valid) ? &it->second : nullptr;
+const EditorApp::ModelInfo *EditorApp::GetModelInfo(AssetGuid guid) const {
+  auto it = models_.find(guid.value);
+  return (it != models_.end() && it->second.valid) ? &it->second : nullptr;
 }
 
 void EditorApp::StopAudioPreview() {
-    if (preview_.audioLoaded) {
-        StopMusicStream(preview_.audioStream);
-        UnloadMusicStream(preview_.audioStream);
-        preview_.audioStream = Music{};
-        preview_.audioLoaded = false;
-        preview_.audioPlaying = false;
-    }
+  if (preview_.audioLoaded) {
+    StopMusicStream(preview_.audioStream);
+    UnloadMusicStream(preview_.audioStream);
+    preview_.audioStream = Music{};
+    preview_.audioLoaded = false;
+    preview_.audioPlaying = false;
+  }
 }
 
 void EditorApp::SelectAssetForPreview(AssetGuid guid) {
-    StopAudioPreview();
-    preview_ = AssetPreviewState{};
-    const auto* entry = db_.Find(guid);
-    if (!entry) return;
+  StopAudioPreview();
+  preview_ = AssetPreviewState{};
+  const auto *entry = db_.Find(guid);
+  if (!entry)
+    return;
 
-    preview_.guid = guid;
-    preview_.relPath = entry->relPath;
-    preview_.isModel = IsModelPath(entry->relPath);
-    preview_.isAudio = IsAudioPath(entry->relPath);
+  preview_.guid = guid;
+  preview_.relPath = entry->relPath;
+  preview_.isModel = IsModelPath(entry->relPath);
+  preview_.isAudio = IsAudioPath(entry->relPath);
 
-    const std::string abs = (assetsRoot_ / entry->relPath).string();
-    if (preview_.isModel) {
-        // Garante metadados carregados no cache de modelos
-        if (models_.count(guid.value) == 0) {
-            ModelInfo info;
-            info.handle = ctx_->renderer.LoadStaticModel(abs.c_str());
-            if (info.handle.IsValid()) {
-                if (Model* m = ctx_->assets.GetModel(info.handle)) {
-                    info.bounds = GetModelBoundingBox(*m);
-                    info.meshCount = m->meshCount;
-                    info.materialCount = m->materialCount;
-                    for (int i = 0; i < m->meshCount; ++i) info.triangleCount += m->meshes[i].triangleCount;
-                    const Vector3 a = info.bounds.min, b = info.bounds.max;
-                    const float mx = std::max(std::fabs(a.x), std::fabs(b.x));
-                    const float my = std::max(std::fabs(a.y), std::fabs(b.y));
-                    const float mz = std::max(std::fabs(a.z), std::fabs(b.z));
-                    info.pivotRadius = std::sqrt(mx * mx + my * my + mz * mz);
-                    info.valid = true;
-                }
-            }
-            models_[guid.value] = info;
+  const std::string abs = (assetsRoot_ / entry->relPath).string();
+  if (preview_.isModel) {
+    // Garante metadados carregados no cache de modelos
+    if (models_.count(guid.value) == 0) {
+      ModelInfo info;
+      info.handle = ctx_->renderer.LoadStaticModel(abs.c_str());
+      if (info.handle.IsValid()) {
+        if (Model *m = ctx_->assets.GetModel(info.handle)) {
+          info.bounds = GetModelBoundingBox(*m);
+          info.meshCount = m->meshCount;
+          info.materialCount = m->materialCount;
+          for (int i = 0; i < m->meshCount; ++i)
+            info.triangleCount += m->meshes[i].triangleCount;
+          const Vector3 a = info.bounds.min, b = info.bounds.max;
+          const float mx = std::max(std::fabs(a.x), std::fabs(b.x));
+          const float my = std::max(std::fabs(a.y), std::fabs(b.y));
+          const float mz = std::max(std::fabs(a.z), std::fabs(b.z));
+          info.pivotRadius = std::sqrt(mx * mx + my * my + mz * mz);
+          info.valid = true;
         }
-        // Só tenta ler animações se o modelo carregou com geometria válida (evita crash em .gltf sem .bin).
-        const auto mit = models_.find(guid.value);
-        const std::string ext = LowerExt(entry->relPath);
-        if (mit != models_.end() && mit->second.valid && (ext == ".glb" || ext == ".gltf" || ext == ".iqm")) {
-            int count = 0;
-            ModelAnimation* anims = LoadModelAnimations(abs.c_str(), &count);
-            if (anims && count > 0) {
-                preview_.animCount = count;
-                for (int i = 0; i < count; ++i) {
-                    preview_.animNames.emplace_back(anims[i].name[0] ? anims[i].name : ("Clip " + std::to_string(i)));
-                }
-                UnloadModelAnimations(anims, count);
-            }
-        }
-    } else if (preview_.isAudio && ctx_->audio.IsReady()) {
-        Music m = LoadMusicStream(abs.c_str());
-        if (m.ctxData != nullptr) {
-            m.looping = false;
-            preview_.audioStream = m;
-            preview_.audioLoaded = true;
-        }
+      }
+      models_[guid.value] = info;
     }
+    // Só tenta ler animações se o modelo carregou com geometria válida (evita
+    // crash em .gltf sem .bin).
+    const auto mit = models_.find(guid.value);
+    const std::string ext = LowerExt(entry->relPath);
+    if (mit != models_.end() && mit->second.valid &&
+        (ext == ".glb" || ext == ".gltf" || ext == ".iqm")) {
+      int count = 0;
+      ModelAnimation *anims = LoadModelAnimations(abs.c_str(), &count);
+      if (anims && count > 0) {
+        preview_.animCount = count;
+        for (int i = 0; i < count; ++i) {
+          preview_.animNames.emplace_back(
+              anims[i].name[0] ? anims[i].name : ("Clip " + std::to_string(i)));
+        }
+        UnloadModelAnimations(anims, count);
+      }
+    }
+  } else if (preview_.isAudio && ctx_->audio.IsReady()) {
+    Music m = LoadMusicStream(abs.c_str());
+    if (m.ctxData != nullptr) {
+      m.looping = false;
+      preview_.audioStream = m;
+      preview_.audioLoaded = true;
+    }
+  }
 }
 
 // ------------------------------------------------------------------ viewport
 
 Vector3 EditorApp::CameraForward() const {
-    const float cp = std::cos(pitch_);
-    return Vector3{ cp * std::cos(yaw_), std::sin(pitch_), cp * std::sin(yaw_) };
+  const float cp = std::cos(pitch_);
+  return Vector3{cp * std::cos(yaw_), std::sin(pitch_), cp * std::sin(yaw_)};
 }
 
-void EditorApp::UpdateCamera(engine::EngineContext& ctx, float dt) {
-    ImGuiIO& io = ImGui::GetIO();
-    const bool rmb = IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
+void EditorApp::UpdateCamera(engine::EngineContext &ctx, float dt) {
+  ImGuiIO &io = ImGui::GetIO();
+  const bool rmb = IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
 
-    if (!vpLooking_ && rmb && vpHovered_) {
-        vpLooking_ = true;
-        gizmo_.Cancel();
-        ctx.window.SetCursorLocked(true);
-        io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
-    } else if (vpLooking_ && !rmb) {
-        vpLooking_ = false;
-        ctx.window.SetCursorLocked(false);
-        io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+  if (!vpLooking_ && rmb && vpHovered_) {
+    vpLooking_ = true;
+    gizmo_.Cancel();
+    ctx.window.SetCursorLocked(true);
+    io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+  } else if (vpLooking_ && !rmb) {
+    vpLooking_ = false;
+    ctx.window.SetCursorLocked(false);
+    io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+  }
+
+  const Vector3 fwd = CameraForward();
+  if (vpLooking_) {
+    const Vector2 d = GetMouseDelta();
+    if (d.x != 0.0f || d.y != 0.0f) {
+      yaw_ += d.x * 0.0025f;
+      pitch_ = Clamp(pitch_ - d.y * 0.0025f, -1.5f, 1.5f);
+      viewportDirty_ = true;
     }
-
-    const Vector3 fwd = CameraForward();
-    if (vpLooking_) {
-        const Vector2 d = GetMouseDelta();
-        if (d.x != 0.0f || d.y != 0.0f) {
-            yaw_ += d.x * 0.0025f;
-            pitch_ = Clamp(pitch_ - d.y * 0.0025f, -1.5f, 1.5f);
-            viewportDirty_ = true;
-        }
-        const Vector3 right = Vector3Normalize(Vector3CrossProduct(fwd, Vector3{ 0, 1, 0 }));
-        Vector3 move{};
-        if (IsKeyDown(KEY_W)) move = Vector3Add(move, fwd);
-        if (IsKeyDown(KEY_S)) move = Vector3Subtract(move, fwd);
-        if (IsKeyDown(KEY_D)) move = Vector3Add(move, right);
-        if (IsKeyDown(KEY_A)) move = Vector3Subtract(move, right);
-        if (IsKeyDown(KEY_E)) move.y += 1.0f;
-        if (IsKeyDown(KEY_Q)) move.y -= 1.0f;
-        if (Vector3LengthSqr(move) > 0.0f) {
-            const float speed = moveSpeed_ * (IsKeyDown(KEY_LEFT_SHIFT) ? 3.0f : 1.0f);
-            camPos_ = Vector3Add(camPos_, Vector3Scale(Vector3Normalize(move), speed * dt));
-            viewportDirty_ = true;
-        }
-    } else if (vpHovered_) {
-        const float wheel = GetMouseWheelMove();
-        if (wheel != 0.0f) {
-            camPos_ = Vector3Add(camPos_, Vector3Scale(fwd, wheel * 1.5f));
-            viewportDirty_ = true;
-        }
+    const Vector3 right =
+        Vector3Normalize(Vector3CrossProduct(fwd, Vector3{0, 1, 0}));
+    Vector3 move{};
+    if (IsKeyDown(KEY_W))
+      move = Vector3Add(move, fwd);
+    if (IsKeyDown(KEY_S))
+      move = Vector3Subtract(move, fwd);
+    if (IsKeyDown(KEY_D))
+      move = Vector3Add(move, right);
+    if (IsKeyDown(KEY_A))
+      move = Vector3Subtract(move, right);
+    if (IsKeyDown(KEY_E))
+      move.y += 1.0f;
+    if (IsKeyDown(KEY_Q))
+      move.y -= 1.0f;
+    if (Vector3LengthSqr(move) > 0.0f) {
+      const float speed =
+          moveSpeed_ * (IsKeyDown(KEY_LEFT_SHIFT) ? 3.0f : 1.0f);
+      camPos_ =
+          Vector3Add(camPos_, Vector3Scale(Vector3Normalize(move), speed * dt));
+      viewportDirty_ = true;
     }
+  } else if (vpHovered_) {
+    const float wheel = GetMouseWheelMove();
+    if (wheel != 0.0f) {
+      camPos_ = Vector3Add(camPos_, Vector3Scale(fwd, wheel * 1.5f));
+      viewportDirty_ = true;
+    }
+  }
 
-    camera_.position = camPos_;
-    camera_.target = Vector3Add(camPos_, fwd);
+  camera_.position = camPos_;
+  camera_.target = Vector3Add(camPos_, fwd);
 }
 
 void EditorApp::EnsureViewportSize(int w, int h) {
-    if (w < 16 || h < 16) return;
-    if (viewportRt_.id != 0 && w == vpW_ && h == vpH_) return;
-    if (viewportRt_.id != 0) UnloadRenderTexture(viewportRt_);
-    viewportRt_ = LoadRenderTexture(w, h);
-    SetTextureFilter(viewportRt_.texture, TEXTURE_FILTER_BILINEAR);
-    vpW_ = w;
-    vpH_ = h;
-    viewportDirty_ = true;
+  if (w < 16 || h < 16)
+    return;
+  if (viewportRt_.id != 0 && w == vpW_ && h == vpH_)
+    return;
+  if (viewportRt_.id != 0)
+    UnloadRenderTexture(viewportRt_);
+  viewportRt_ = LoadRenderTexture(w, h);
+  SetTextureFilter(viewportRt_.texture, TEXTURE_FILTER_BILINEAR);
+  vpW_ = w;
+  vpH_ = h;
+  viewportDirty_ = true;
 }
 
-void EditorApp::RenderViewportTexture(engine::EngineContext& ctx) {
-    engine::RenderingServer& r = ctx.renderer;
-    r.Debug().SetEnabled(true);
+void EditorApp::RenderViewportTexture(engine::EngineContext &ctx) {
+  engine::RenderingServer &r = ctx.renderer;
+  r.Debug().SetEnabled(true);
 
-    BeginTextureMode(viewportRt_);
-    r.BeginScene(camera_, kSky, vpW_, vpH_);
+  BeginTextureMode(viewportRt_);
+  r.BeginScene(camera_, kSky, vpW_, vpH_);
 
-    engine::DebugDraw& dd = r.Debug();
-    if (showGrid_) {
-        constexpr int kHalf = 20;
-        for (int i = -kHalf; i <= kHalf; ++i) {
-            const Color c = (i == 0) ? Color{ 90, 90, 110, 255 } : Color{ 58, 58, 66, 255 };
-            dd.Line(Vector3{ (float)i, 0, (float)-kHalf }, Vector3{ (float)i, 0, (float)kHalf }, c);
-            dd.Line(Vector3{ (float)-kHalf, 0, (float)i }, Vector3{ (float)kHalf, 0, (float)i }, c);
-        }
+  engine::DebugDraw &dd = r.Debug();
+  if (showGrid_) {
+    constexpr int kHalf = 20;
+    for (int i = -kHalf; i <= kHalf; ++i) {
+      const Color c =
+          (i == 0) ? Color{90, 90, 110, 255} : Color{58, 58, 66, 255};
+      dd.Line(Vector3{(float)i, 0, (float)-kHalf},
+              Vector3{(float)i, 0, (float)kHalf}, c);
+      dd.Line(Vector3{(float)-kHalf, 0, (float)i},
+              Vector3{(float)kHalf, 0, (float)i}, c);
     }
+  }
 
-    scene_.ForEach<Transform3D>([&](Entity e, Transform3D&) {
-        const MeshRenderer* mr = scene_.Get<MeshRenderer>(e);
-        const ModelInfo* mi = mr ? GetModelInfo(mr->model) : nullptr;
-        if (mr && !mr->visible) return;
+  scene_.ForEach<Transform3D>([&](Entity e, Transform3D &) {
+    const MeshRenderer *mr = scene_.Get<MeshRenderer>(e);
+    const ModelInfo *mi = mr ? GetModelInfo(mr->model) : nullptr;
+    if (mr && !mr->visible)
+      return;
 
-        const Matrix world = engine::WorldMatrix(scene_, e);
-        Vector3 pos, axis, scale;
-        float angleDeg = 0.0f;
-        DecomposeWorldMatrix(world, pos, axis, angleDeg, scale);
+    const Matrix world = engine::WorldMatrix(scene_, e);
+    Vector3 pos, axis, scale;
+    float angleDeg = 0.0f;
+    DecomposeWorldMatrix(world, pos, axis, angleDeg, scale);
 
-        if (mi) {
-            engine::StaticMeshCmd cmd;
-            cmd.model = mi->handle;
-            cmd.position = pos;
-            cmd.rotationAxis = axis;
-            cmd.rotationDeg = angleDeg;
-            cmd.scale = scale;
-            cmd.tint = mr->tint;
-            const float maxScale = std::max({ std::fabs(scale.x), std::fabs(scale.y), std::fabs(scale.z) });
-            cmd.cullRadius = mi->pivotRadius * maxScale;
-            cmd.maxDrawDist = std::numeric_limits<float>::max();
-            r.SubmitStaticMesh(cmd);
-        } else {
-            const BoundingBox unit{ Vector3{ -0.25f, -0.25f, -0.25f }, Vector3{ 0.25f, 0.25f, 0.25f } };
-            DrawOrientedBoxWires(dd, unit, world, Color{ 150, 150, 160, 255 });
-        }
-    });
-
-    // Destaque OBB da selecionada + Gizmo 3D (somente no modo edição)
-    if (selected_.IsValid() && scene_.IsAlive(selected_)) {
-        if (scene_.Get<Transform3D>(selected_)) {
-            const Matrix world = engine::WorldMatrix(scene_, selected_);
-            const MeshRenderer* mr = scene_.Get<MeshRenderer>(selected_);
-            const ModelInfo* mi = mr ? GetModelInfo(mr->model) : nullptr;
-            const BoundingBox bb = mi ? mi->bounds : BoundingBox{ Vector3{ -0.28f, -0.28f, -0.28f }, Vector3{ 0.28f, 0.28f, 0.28f } };
-            DrawOrientedBoxWires(dd, bb, world, Color{ 255, 210, 60, 255 });
-
-            if (mode_ == EditorMode::Editing) {
-                gizmo_.Draw(dd, camera_, Vector3{ world.m12, world.m13, world.m14 });
-            }
-        }
+    if (mi) {
+      engine::StaticMeshCmd cmd;
+      cmd.model = mi->handle;
+      cmd.position = pos;
+      cmd.rotationAxis = axis;
+      cmd.rotationDeg = angleDeg;
+      cmd.scale = scale;
+      cmd.tint = mr->tint;
+      const float maxScale = std::max(
+          {std::fabs(scale.x), std::fabs(scale.y), std::fabs(scale.z)});
+      cmd.cullRadius = mi->pivotRadius * maxScale;
+      cmd.maxDrawDist = std::numeric_limits<float>::max();
+      r.SubmitStaticMesh(cmd);
+    } else {
+      const BoundingBox unit{Vector3{-0.25f, -0.25f, -0.25f},
+                             Vector3{0.25f, 0.25f, 0.25f}};
+      DrawOrientedBoxWires(dd, unit, world, Color{150, 150, 160, 255});
     }
+  });
 
-    r.ExecuteScenePasses();
-    EndTextureMode();
+  // Destaque OBB da selecionada + Gizmo 3D (somente no modo edição)
+  if (selected_.IsValid() && scene_.IsAlive(selected_)) {
+    if (scene_.Get<Transform3D>(selected_)) {
+      const Matrix world = engine::WorldMatrix(scene_, selected_);
+      const MeshRenderer *mr = scene_.Get<MeshRenderer>(selected_);
+      const ModelInfo *mi = mr ? GetModelInfo(mr->model) : nullptr;
+      const BoundingBox bb = mi ? mi->bounds
+                                : BoundingBox{Vector3{-0.28f, -0.28f, -0.28f},
+                                              Vector3{0.28f, 0.28f, 0.28f}};
+      DrawOrientedBoxWires(dd, bb, world, Color{255, 210, 60, 255});
+
+      if (mode_ == EditorMode::Editing) {
+        gizmo_.Draw(dd, camera_, Vector3{world.m12, world.m13, world.m14});
+      }
+    }
+  }
+
+  r.ExecuteScenePasses();
+  EndTextureMode();
 }
 
 void EditorApp::PickAt(float localX, float localY) {
-    const Ray worldRay = GetScreenToWorldRayEx(Vector2{ localX, localY }, camera_, vpW_, vpH_);
-    Entity best{};
-    float bestDist = std::numeric_limits<float>::max();
+  const Ray worldRay =
+      GetScreenToWorldRayEx(Vector2{localX, localY}, camera_, vpW_, vpH_);
+  Entity best{};
+  float bestDist = std::numeric_limits<float>::max();
 
-    scene_.ForEach<Transform3D>([&](Entity e, Transform3D&) {
-        const MeshRenderer* mr = scene_.Get<MeshRenderer>(e);
-        if (mr && !mr->visible) return;
-        const ModelInfo* mi = mr ? GetModelInfo(mr->model) : nullptr;
-        const BoundingBox localBox = mi ? mi->bounds
-                                        : BoundingBox{ Vector3{ -0.25f, -0.25f, -0.25f }, Vector3{ 0.25f, 0.25f, 0.25f } };
+  scene_.ForEach<Transform3D>([&](Entity e, Transform3D &) {
+    const MeshRenderer *mr = scene_.Get<MeshRenderer>(e);
+    if (mr && !mr->visible)
+      return;
+    const ModelInfo *mi = mr ? GetModelInfo(mr->model) : nullptr;
+    const BoundingBox localBox =
+        mi ? mi->bounds
+           : BoundingBox{Vector3{-0.25f, -0.25f, -0.25f},
+                         Vector3{0.25f, 0.25f, 0.25f}};
 
-        // Picking OBB exato: transforma o raio para o espaço local da entidade (respeita rotação, escala e pai).
-        const Matrix world = engine::WorldMatrix(scene_, e);
-        const Matrix inv = MatrixInvert(world);
-        Ray localRay;
-        localRay.position = Vector3Transform(worldRay.position, inv);
-        const Vector3 worldTip = Vector3Add(worldRay.position, worldRay.direction);
-        localRay.direction = Vector3Normalize(Vector3Subtract(Vector3Transform(worldTip, inv), localRay.position));
+    // Picking OBB exato: transforma o raio para o espaço local da entidade
+    // (respeita rotação, escala e pai).
+    const Matrix world = engine::WorldMatrix(scene_, e);
+    const Matrix inv = MatrixInvert(world);
+    Ray localRay;
+    localRay.position = Vector3Transform(worldRay.position, inv);
+    const Vector3 worldTip = Vector3Add(worldRay.position, worldRay.direction);
+    localRay.direction = Vector3Normalize(
+        Vector3Subtract(Vector3Transform(worldTip, inv), localRay.position));
 
-        const RayCollision c = GetRayCollisionBox(localRay, localBox);
-        if (c.hit) {
-            const Vector3 worldHit = Vector3Transform(c.point, world);
-            const float worldDist = Vector3Distance(worldRay.position, worldHit);
-            if (worldDist < bestDist) {
-                bestDist = worldDist;
-                best = e;
-            }
-        }
-    });
+    const RayCollision c = GetRayCollisionBox(localRay, localBox);
+    if (c.hit) {
+      const Vector3 worldHit = Vector3Transform(c.point, world);
+      const float worldDist = Vector3Distance(worldRay.position, worldHit);
+      if (worldDist < bestDist) {
+        bestDist = worldDist;
+        best = e;
+      }
+    }
+  });
 
-    selected_ = best;
-    viewportDirty_ = true;
+  selected_ = best;
+  viewportDirty_ = true;
 }
 
 } // namespace editor

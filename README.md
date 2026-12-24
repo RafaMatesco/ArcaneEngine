@@ -50,7 +50,7 @@ cmake --build build --config Release --parallel
 ### Para rodar o editor, basta executar o seguinte comando no terminal:
 - Troque o caminho da raíz do projeto para o seu caminho
 ```bash
-.\build\editor\Release\arcane_editor.exe "R:\Dev\ArcaneEngine\"
+.\build\editor\Release\arcane_editor.exe "R:\Dev\ArcaneEngine"
 ```
 
 ## Invariantes
