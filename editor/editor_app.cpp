@@ -173,6 +173,15 @@ void EditorApp::Render(engine::EngineContext& ctx, float) {
 }
 
 void EditorApp::RenderOverlay(engine::EngineContext& ctx) {
+    // Repassa caracteres coletados por InputManager::PollHardware() (que drenou GetCharPressed() no início do frame)
+    // para a fila de entrada do ImGui antes de ImGui::NewFrame().
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.WantCaptureKeyboard) {
+        for (uint32_t cp : ctx.input.GetTypedCodepoints()) {
+            io.AddInputCharacter(cp);
+        }
+    }
+
     rlImGuiBegin();
     DrawMenuBar(ctx);
     DrawDockspace();
@@ -599,7 +608,7 @@ void EditorApp::ImportAssetFiles(std::vector<fs::path> files) {
     }
 
     SetStatus("Importando " + std::to_string(files.size()) + " arquivo(s)...");
-    importFuture_ = std::async(std::launch::async, [root = assetsRoot_, list = std::move(files)]() -> ImportResult {
+    importFuture_ = std::async(std::launch::async, [root = assetsRoot_, curFolder = currentFolder_, list = std::move(files)]() -> ImportResult {
         ImportResult res;
         std::error_code ec;
         const fs::path canonRoot = fs::weakly_canonical(root, ec);
@@ -671,8 +680,8 @@ void EditorApp::ImportAssetFiles(std::vector<fs::path> files) {
             const std::string stem = src.stem().string();
             const std::string ext = src.extension().string();
 
-            // .gltf ganha pasta própria (models/<nome>/) para isolar seu .bin e texturas sem colidir com outros modelos.
-            fs::path destDir = root / categoryFolder(src.extension());
+            // Se o usuário estiver dentro de uma pasta personalizada, importa nela; na raiz, organiza por categoria.
+            fs::path destDir = curFolder.empty() ? (root / categoryFolder(src.extension())) : (root / curFolder);
             if (extLower == ".gltf") destDir /= stem;
             fs::create_directories(destDir, ec);
 
@@ -708,6 +717,76 @@ void EditorApp::PollAssetImport() {
     if (res.skipped > 0) msg += (msg.empty() ? "" : " | ") + std::to_string(res.skipped) + " ignorado(s)";
     if (res.failed > 0) msg += (msg.empty() ? "" : " | ") + std::to_string(res.failed) + " falha(s)";
     if (!msg.empty()) SetStatus(std::move(msg));
+}
+
+bool EditorApp::CreateAssetFolder(const std::string& parentRel, const std::string& folderName) {
+    if (folderName.empty() || folderName.find('/') != std::string::npos || folderName.find('\\') != std::string::npos ||
+        folderName == "." || folderName == "..") {
+        SetStatus("Nome de pasta inválido");
+        return false;
+    }
+    const fs::path target = parentRel.empty() ? (assetsRoot_ / folderName) : (assetsRoot_ / parentRel / folderName);
+    std::error_code ec;
+    if (!fs::create_directories(target, ec) && ec) {
+        SetStatus("Falha ao criar pasta");
+        return false;
+    }
+    assetFilterDirty_ = true;
+    SetStatus("Pasta criada: " + folderName);
+    return true;
+}
+
+bool EditorApp::MoveAssetToFolder(AssetGuid guid, const std::string& targetFolderRel) {
+    const auto* entry = db_.Find(guid);
+    if (!entry) return false;
+
+    const fs::path srcFile = assetsRoot_ / entry->relPath;
+    const fs::path targetDir = targetFolderRel.empty() ? assetsRoot_ : (assetsRoot_ / targetFolderRel);
+    std::error_code ec;
+    fs::create_directories(targetDir, ec);
+
+    // Se for um .gltf dentro de uma pasta bundle dedicada (ex: models/Hero/Hero.gltf), move a pasta inteira com .bin e texturas!
+    const std::string ext = LowerExt(entry->relPath);
+    const fs::path parentDir = srcFile.parent_path();
+    const bool isGltfBundle = (ext == ".gltf") && (parentDir != assetsRoot_) &&
+                              (parentDir.filename() == srcFile.stem());
+
+    if (isGltfBundle) {
+        const fs::path dstBundle = targetDir / parentDir.filename();
+        if (fs::weakly_canonical(parentDir, ec) == fs::weakly_canonical(dstBundle, ec)) return false;
+        if (fs::exists(dstBundle, ec)) {
+            SetStatus("Já existe uma pasta com esse nome no destino");
+            return false;
+        }
+        fs::rename(parentDir, dstBundle, ec);
+        if (ec) {
+            SetStatus("Não foi possível mover o pacote glTF");
+            return false;
+        }
+    } else {
+        const fs::path dstFile = targetDir / srcFile.filename();
+        if (fs::weakly_canonical(srcFile, ec) == fs::weakly_canonical(dstFile, ec)) return false;
+        if (fs::exists(dstFile, ec)) {
+            SetStatus("Já existe um arquivo com esse nome no destino");
+            return false;
+        }
+        fs::rename(srcFile, dstFile, ec);
+        if (ec) {
+            SetStatus("Não foi possível mover o arquivo");
+            return false;
+        }
+        // Move o .meta junto para preservar o GUID em todas as cenas!
+        const fs::path srcMeta = WithSuffix(srcFile, ".meta");
+        const fs::path dstMeta = WithSuffix(dstFile, ".meta");
+        if (fs::exists(srcMeta, ec)) {
+            ec.clear();
+            fs::rename(srcMeta, dstMeta, ec);
+        }
+    }
+
+    StartAssetScan();
+    SetStatus("Asset movido para " + (targetFolderRel.empty() ? std::string("assets/") : targetFolderRel));
+    return true;
 }
 
 void EditorApp::ReleaseAllModels() {

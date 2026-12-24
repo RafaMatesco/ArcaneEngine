@@ -429,6 +429,14 @@ void EditorApp::DrawProperty(const PropInfo& p, void* data) {
                     changed = true;
                 }
                 for (const auto& entry : db_.Entries()) {
+                    // Oculta texturas internas de pacotes .gltf no combo de assets (a menos que Deps esteja ligado)
+                    if (!showAssetDeps_) {
+                        const std::string ext = LowerExt(entry.relPath);
+                        if (ext != ".gltf") {
+                            const std::string dir = fs::path(entry.relPath).parent_path().generic_string();
+                            if (std::binary_search(gltfBundleDirs_.begin(), gltfBundleDirs_.end(), dir)) continue;
+                        }
+                    }
                     const bool sel = (entry.guid == g);
                     if (ImGui::Selectable(entry.relPath.c_str(), sel)) {
                         g = entry.guid;
@@ -520,15 +528,110 @@ void EditorApp::DrawInspector() {
 // ------------------------------------------------------------------ asset browser & preview
 
 void EditorApp::RebuildAssetFilter() {
+    gltfBundleDirs_.clear();
+    assetFolders_.clear();
     assetFilterIdx_.clear();
+
     const auto& entries = db_.Entries();
-    for (size_t i = 0; i < entries.size(); ++i) {
-        if (ContainsCaseInsensitive(entries[i].relPath, assetFilter_)) {
-            assetFilterIdx_.push_back(i);
+
+    // 1. Identifica pastas que abrigam arquivos .gltf (para ocultar texturas dependentes como BaseColor/Normal/ORM).
+    for (const auto& e : entries) {
+        if (LowerExt(e.relPath) == ".gltf") {
+            const std::string dir = fs::path(e.relPath).parent_path().generic_string();
+            if (!dir.empty()) gltfBundleDirs_.push_back(dir);
         }
     }
+    std::sort(gltfBundleDirs_.begin(), gltfBundleDirs_.end());
+    gltfBundleDirs_.erase(std::unique(gltfBundleDirs_.begin(), gltfBundleDirs_.end()), gltfBundleDirs_.end());
+
+    // 2. Coleta pastas reais em assets/ (incluindo pastas vazias criadas pelo usuário).
+    std::error_code ec;
+    if (fs::is_directory(assetsRoot_, ec)) {
+        for (fs::recursive_directory_iterator it(assetsRoot_, ec), end; !ec && it != end; it.increment(ec)) {
+            if (!it->is_directory(ec)) continue;
+            const std::string rel = fs::relative(it->path(), assetsRoot_, ec).generic_string();
+            if (ec || rel.empty() || rel[0] == '.') continue;
+            // Oculta pastas internas de bundle .gltf na árvore quando Deps estiver desligado
+            if (!showAssetDeps_ && std::binary_search(gltfBundleDirs_.begin(), gltfBundleDirs_.end(), rel)) continue;
+            assetFolders_.push_back(rel);
+        }
+    }
+    std::sort(assetFolders_.begin(), assetFolders_.end());
+
+    // Se a pasta selecionada deixou de existir, volta para a raiz.
+    if (!currentFolder_.empty() &&
+        !std::binary_search(assetFolders_.begin(), assetFolders_.end(), currentFolder_)) {
+        currentFolder_.clear();
+    }
+
+    // 3. Filtra assets visíveis (por busca global se houver texto, ou pela pasta atual).
+    const bool searching = !assetFilter_.empty();
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        const std::string ext = LowerExt(e.relPath);
+        const std::string dir = fs::path(e.relPath).parent_path().generic_string();
+        const bool inGltfDir = !dir.empty() && std::binary_search(gltfBundleDirs_.begin(), gltfBundleDirs_.end(), dir);
+
+        // Oculta texturas auxiliares dentro de pastas de .gltf quando showAssetDeps_ == false
+        if (!showAssetDeps_ && inGltfDir && ext != ".gltf") continue;
+
+        if (searching) {
+            if (ContainsCaseInsensitive(e.relPath, assetFilter_)) assetFilterIdx_.push_back(i);
+        } else {
+            // Para .gltf em pasta bundle (ex: models/Hero/Hero.gltf), exibe-o diretamente na pasta pai ("models")!
+            std::string logicalFolder = dir;
+            if (!showAssetDeps_ && inGltfDir && ext == ".gltf") {
+                logicalFolder = fs::path(dir).parent_path().generic_string();
+            }
+            if (logicalFolder == currentFolder_) {
+                assetFilterIdx_.push_back(i);
+            }
+        }
+    }
+
     assetFilterApplied_ = assetFilter_;
     assetFilterDirty_ = false;
+}
+
+void EditorApp::DrawFolderTreeNode(const std::string& folderRel, const std::string& label) {
+    // Coleta filhos diretos desta pasta
+    std::vector<std::string> children;
+    const std::string prefix = folderRel.empty() ? std::string{} : (folderRel + "/");
+    for (const std::string& f : assetFolders_) {
+        if (!prefix.empty() && f.rfind(prefix, 0) != 0) continue;
+        const std::string tail = f.substr(prefix.size());
+        if (tail.find('/') == std::string::npos) children.push_back(f);
+    }
+
+    ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth |
+                               ImGuiTreeNodeFlags_DefaultOpen;
+    if (children.empty()) flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+    if (currentFolder_ == folderRel) flags |= ImGuiTreeNodeFlags_Selected;
+
+    const std::string idLabel = label + "##dir_" + folderRel;
+    const bool open = ImGui::TreeNodeEx(idLabel.c_str(), flags);
+    if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
+        currentFolder_ = folderRel;
+        assetFilterDirty_ = true;
+    }
+
+    // Arrastar um asset sobre uma pasta move o asset (e seu .meta / bundle .gltf) para ela!
+    if (ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kPayloadAssetGuid)) {
+            if (payload->DataSize == sizeof(uint64_t)) {
+                MoveAssetToFolder(AssetGuid{ *static_cast<const uint64_t*>(payload->Data) }, folderRel);
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
+
+    if (!children.empty() && open) {
+        for (const std::string& child : children) {
+            const std::string childName = fs::path(child).filename().string();
+            DrawFolderTreeNode(child, childName);
+        }
+        ImGui::TreePop();
+    }
 }
 
 void EditorApp::DrawAssetBrowser(engine::EngineContext&) {
@@ -540,6 +643,11 @@ void EditorApp::DrawAssetBrowser(engine::EngineContext&) {
     const bool importing = importFuture_.valid();
     ImGui::BeginDisabled(importing || mode_ == EditorMode::Playing);
     if (ImGui::Button(importing ? "Importando..." : "+ Importar...")) OpenImportDialog();
+    ImGui::SameLine();
+    if (ImGui::Button("+ Pasta")) {
+        newFolderName_.clear();
+        openNewFolder_ = true;
+    }
     ImGui::EndDisabled();
 
     ImGui::SameLine();
@@ -549,53 +657,77 @@ void EditorApp::DrawAssetBrowser(engine::EngineContext&) {
     ImGui::EndDisabled();
 
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(220.0f);
+    ImGui::SetNextItemWidth(200.0f);
     if (ImGui::InputTextWithHint("##asset_filter", "Filtrar assets...", &assetFilter_)) {
         assetFilterDirty_ = true;
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("%zu asset(s) em %s", db_.Count(), assetsRoot_.string().c_str());
+    if (ImGui::Checkbox("Deps", &showAssetDeps_)) {
+        assetFilterDirty_ = true;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Mostrar texturas/arquivos auxiliares dentro de pacotes .gltf");
+    }
+
+    ImGui::SameLine();
+    ImGui::TextDisabled("Pasta: assets/%s", currentFolder_.c_str());
     ImGui::Separator();
 
     if (assetFilterDirty_ || assetFilterApplied_ != assetFilter_) {
         RebuildAssetFilter();
     }
 
-    if (assetFilterIdx_.empty()) {
-        ImGui::TextDisabled("Nenhum asset encontrado. Clique em '+ Importar...' ou arraste arquivos (.glb, .png, .wav, .scene...) para a janela.");
-    } else if (ImGui::BeginChild("asset_list")) {
-        const auto& entries = db_.Entries();
-        ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(assetFilterIdx_.size()));
-        while (clipper.Step()) {
-            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
-                const auto& e = entries[assetFilterIdx_[static_cast<size_t>(row)]];
-                ImGui::PushID(static_cast<int>(row));
+    // Layout de 2 colunas: árvore de pastas à esquerda, conteúdo à direita
+    const float leftW = 190.0f;
+    if (ImGui::BeginChild("asset_folders_pane", ImVec2(leftW, 0), true)) {
+        DrawFolderTreeNode("", "assets");
+    }
+    ImGui::EndChild();
 
-                char label[280];
-                std::snprintf(label, sizeof(label), "%s  %s", AssetBadge(e.relPath), e.relPath.c_str());
-                const bool isSel = (preview_.guid == e.guid);
-                if (ImGui::Selectable(label, isSel, ImGuiSelectableFlags_AllowDoubleClick)) {
-                    SelectAssetForPreview(e.guid);
+    ImGui::SameLine();
+
+    if (ImGui::BeginChild("asset_list_pane", ImVec2(0, 0), false)) {
+        if (assetFilterIdx_.empty()) {
+            ImGui::TextDisabled(assetFilter_.empty()
+                ? "Pasta vazia. Clique em '+ Importar...', arraste arquivos para a janela ou mova assets para cá."
+                : "Nenhum asset corresponde ao filtro.");
+        } else {
+            const auto& entries = db_.Entries();
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(assetFilterIdx_.size()));
+            while (clipper.Step()) {
+                for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                    const auto& e = entries[assetFilterIdx_[static_cast<size_t>(row)]];
+                    ImGui::PushID(static_cast<int>(row));
+
+                    const std::string displayName = assetFilter_.empty()
+                        ? fs::path(e.relPath).filename().string()
+                        : e.relPath;
+                    char label[280];
+                    std::snprintf(label, sizeof(label), "%s  %s", AssetBadge(e.relPath), displayName.c_str());
+                    const bool isSel = (preview_.guid == e.guid);
+                    if (ImGui::Selectable(label, isSel, ImGuiSelectableFlags_AllowDoubleClick)) {
+                        SelectAssetForPreview(e.guid);
+                    }
+
+                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                        if (LowerExt(e.relPath) == ".scene") OpenScene(assetsRoot_ / e.relPath);
+                        else if (IsModelPath(e.relPath)) InstantiateModel(e.guid);
+                    }
+
+                    if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+                        const uint64_t raw = e.guid.value;
+                        ImGui::SetDragDropPayload(kPayloadAssetGuid, &raw, sizeof(raw));
+                        ImGui::Text("%s", displayName.c_str());
+                        ImGui::EndDragDropSource();
+                    }
+
+                    ImGui::PopID();
                 }
-
-                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                    if (LowerExt(e.relPath) == ".scene") OpenScene(assetsRoot_ / e.relPath);
-                    else if (IsModelPath(e.relPath)) InstantiateModel(e.guid);
-                }
-
-                if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
-                    const uint64_t raw = e.guid.value;
-                    ImGui::SetDragDropPayload(kPayloadAssetGuid, &raw, sizeof(raw));
-                    ImGui::Text("%s", e.relPath.c_str());
-                    ImGui::EndDragDropSource();
-                }
-
-                ImGui::PopID();
             }
         }
-        ImGui::EndChild();
     }
+    ImGui::EndChild();
 
     ImGui::End();
 }
@@ -753,6 +885,23 @@ void EditorApp::DrawModals() {
             fs::remove(recoveryPath_, ec);
             ImGui::CloseCurrentPopup();
         }
+        ImGui::EndPopup();
+    }
+
+    if (openNewFolder_) {
+        openNewFolder_ = false;
+        ImGui::OpenPopup("Nova Pasta");
+    }
+
+    if (ImGui::BeginPopupModal("Nova Pasta", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Criar dentro de assets/%s", currentFolder_.c_str());
+        ImGui::SetNextItemWidth(260.0f);
+        const bool enter = ImGui::InputText("##new_folder_name", &newFolderName_, ImGuiInputTextFlags_EnterReturnsTrue);
+        if ((ImGui::Button("Criar", ImVec2(120, 0)) || enter) && !newFolderName_.empty()) {
+            if (CreateAssetFolder(currentFolder_, newFolderName_)) ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancelar", ImVec2(120, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
 }

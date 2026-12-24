@@ -104,6 +104,8 @@ private:
     void PollAssetImport();
     void OpenImportDialog();
     void ImportAssetFiles(std::vector<std::filesystem::path> files);
+    bool CreateAssetFolder(const std::string& parentRel, const std::string& folderName);
+    bool MoveAssetToFolder(engine::AssetGuid guid, const std::string& targetFolderRel);
     void ReleaseAllModels();
     void ReloadModelByRelPath(const std::string& relPath);
     void EnsureModelsLoaded();
@@ -130,6 +132,7 @@ private:
     void DrawInspector();
     void DrawProperty(const engine::PropInfo& p, void* data);
     void DrawAssetBrowser(engine::EngineContext& ctx);
+    void DrawFolderTreeNode(const std::string& folderRel, const std::string& label);
     void DrawAssetPreview();
     void DrawProfiler(engine::EngineContext& ctx);
     void DrawModals();
@@ -169,9 +172,15 @@ private:
 
     std::unordered_map<uint64_t, ModelInfo> models_;
     std::vector<size_t> assetFilterIdx_;
+    std::vector<std::string> assetFolders_;   // pastas reais relativas a assets/ (ex: "models", "models/herois")
+    std::vector<std::string> gltfBundleDirs_; // pastas dedicadas a um .gltf (ex: "models/Female_Ranger")
+    std::string currentFolder_;               // "" = raiz assets/
     std::string assetFilter_;
     std::string assetFilterApplied_;
+    bool showAssetDeps_ = false;
     bool assetFilterDirty_ = true;
+    bool openNewFolder_ = false;
+    std::string newFolderName_;
     AssetPreviewState preview_;
 
     // viewport & gizmo
