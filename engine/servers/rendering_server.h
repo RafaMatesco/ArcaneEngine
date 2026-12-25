@@ -30,6 +30,29 @@ struct RigLoadDesc {
   float minVertexY = 1.42f;
 };
 
+struct OcclusionMaskParams {
+  float maxInsideDist = 0.085f;   // 8.5 cm para dentro da roupa (botas/capuz/saia)
+  float maxOutsideDist = 0.045f;  // 4.5 cm para fora (pele atravessando em bind-pose)
+  float maxTangentDist = 0.0085f; // 8.5 mm tangencial (preserva golas e punhos)
+  float minNormalDot = 0.05f;     // alinhamento mínimo de normais
+  int minCoveredVerts = 2;        // oculta triângulo se >= N vértices cobertos
+};
+
+struct OccluderInput {
+  const Model *model = nullptr;
+  uint32_t hiddenMeshMask = 0;
+};
+
+struct ModelOcclusionMask {
+  struct SubmeshEbo {
+    unsigned int eboId = 0;
+    int triangleCount = 0;
+    bool masked = false;
+  };
+  std::vector<SubmeshEbo> submeshes;
+  bool IsActive() const { return !submeshes.empty(); }
+};
+
 struct StaticMeshCmd {
   ModelHandle model{};
   Vector3 position{0.0f, 0.0f, 0.0f};
@@ -39,6 +62,7 @@ struct StaticMeshCmd {
   Color tint{255, 255, 255, 255};
   float surfaceOffset = 0.0f;
   uint32_t hiddenMeshMask = 0;
+  const ModelOcclusionMask *occlusionMask = nullptr;
   float cullRadius = 3.0f;
   float maxDrawDist = 160.0f;
 };
@@ -118,9 +142,23 @@ struct ViewFrustum {
 //   Pass 2: SkinnedActorsPass (ordenado por RigHandle + cache de pose no frame)
 //   Pass 3: TranslucentMeshPass (ordenado back-to-front)
 //   Pass 4: UnlitVfxPass (projéteis, partículas, ondas e marcadores 3D)
+struct DirectionalLightData {
+  Vector3 direction{0.52f, 0.86f, 0.42f};
+  Color color{255, 250, 240, 255};
+  float intensity = 1.0f;
+};
+
+struct PointLightData {
+  Vector3 position{0.0f, 0.0f, 0.0f};
+  Color color{255, 240, 210, 255};
+  float range = 12.0f;
+  float intensity = 1.0f;
+};
+
 class RenderingServer {
 public:
   static constexpr size_t kMaxRigClips = 8;
+  static constexpr int kMaxPointLights = 8;
 
   RenderingServer() = default;
   ~RenderingServer() { Shutdown(); }
@@ -138,6 +176,11 @@ public:
   // Carrega um esqueleto animado com remapeamento de ossos e detecção
   // automática de cabeça/mão.
   RigHandle LoadRig(const RigLoadDesc &desc);
+
+  // Configura iluminação dinâmica do frame (Direcional + até 8 Point Lights).
+  void SetDirectionalLight(const DirectionalLightData &light);
+  void SetPointLights(const PointLightData *lights, int count);
+  void ResetDefaultLights();
 
   // Inicia a coleta de comandos para o frame 3D atual.
   void BeginScene(const Camera3D &camera, Color skyClearColor,
@@ -166,6 +209,26 @@ public:
                                     const ModelAnimation &src,
                                     ModelAnimation &dst);
   static void UnloadRemappedAnimation(ModelAnimation &anim);
+
+  // Atualiza skinning CPU (posições + normais) sem corromper normais com a
+  // translação dos ossos (corrige bug do UpdateModelAnimation do raylib 5.5).
+  // Zero alocações no hot path.
+  static void UpdateSkinnedModel(Model &model, const ModelAnimation &anim,
+                                 int frame);
+
+  // Calcula índices filtrados (CPU/headless) ocultando triângulos do baseModel
+  // cobertos pelas malhas de occluders em bind-pose.
+  static void ComputeOcclusionMaskIndices(
+      const Model &baseModel, const OccluderInput *occluders,
+      size_t occluderCount, const OcclusionMaskParams &params,
+      std::vector<std::vector<unsigned short>> &outIndices,
+      std::vector<bool> &outSubmeshMasked);
+
+  // Constrói e libera os EBOs de GPU para oclusão granular de triângulos.
+  static ModelOcclusionMask BuildOcclusionMaskGPU(
+      const Model &baseModel, const OccluderInput *occluders,
+      size_t occluderCount, const OcclusionMaskParams &params = {});
+  static void UnloadOcclusionMaskGPU(ModelOcclusionMask &mask);
 
 private:
   struct SkinnedRigResource {
@@ -205,10 +268,20 @@ private:
   Shader toonShader_{};
   int viewPosLoc_ = -1;
   int lightDirLoc_ = -1;
+  int dirLightColorLoc_ = -1;
+  int dirLightIntensityLoc_ = -1;
+  int pointLightCountLoc_ = -1;
+  int pointLightPosLoc_ = -1;
+  int pointLightColorLoc_ = -1;
+  int pointLightParamsLoc_ = -1;
   int ignoreVColLoc_ = -1;
   int surfaceOffsetLoc_ = -1;
   bool shaderReady_ = false;
   bool initialized_ = false;
+
+  DirectionalLightData dirLight_{};
+  std::array<PointLightData, kMaxPointLights> pointLights_{};
+  int pointLightCount_ = 0;
 
   std::vector<SkinnedRigResource> rigs_;
   uint32_t rigGeneration_ = 1;

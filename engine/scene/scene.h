@@ -88,6 +88,7 @@ public:
     size_t Size() const { return dense_.size(); }
     T& DenseAt(size_t i) { return dense_[i]; }
     uint32_t OwnerAt(size_t i) const { return owners_[i]; }
+    const T& DenseAt(size_t i) const { return dense_[i]; }
 
 private:
     std::vector<T> dense_;
@@ -270,6 +271,16 @@ public:
     template <typename T, typename F>
     void ForEach(F&& fn) {
         auto* s = StorageOf<T>(false);
+        if (!s) return;
+        for (size_t i = 0; i < s->Size(); ++i) {
+            const uint32_t idx = s->OwnerAt(i);
+            fn(Entity{ idx, slots_[idx].generation }, s->DenseAt(i));
+        }
+    }
+
+    template <typename T, typename F>
+    void ForEach(F&& fn) const {
+        const auto* s = StorageOf<T>(false);
         if (!s) return;
         for (size_t i = 0; i < s->Size(); ++i) {
             const uint32_t idx = s->OwnerAt(i);

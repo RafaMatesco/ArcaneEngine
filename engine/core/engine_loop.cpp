@@ -21,8 +21,9 @@ int EngineLoop::Run(IGameApp& app, const LoopConfig& config) {
     assets_.Init();
     audio_.Init(assets_);
     renderer_.Init(assets_);
+    physics_.Init();
 
-    EngineContext ctx{ window_, input_, commands_, events_, assets_, renderer_, audio_, false, TimeControl{}, profiler_ };
+    EngineContext ctx{ window_, input_, commands_, events_, assets_, renderer_, audio_, physics_, false, TimeControl{}, profiler_ };
 
     // Teardown único e estritamente na ordem inversa da inicialização.
     // app.OnShutdown também roda se OnInit falhar, para o app liberar o que alocou parcialmente.
@@ -30,6 +31,7 @@ int EngineLoop::Run(IGameApp& app, const LoopConfig& config) {
         commands_.Clear();
         events_.Clear();
         app.OnShutdown(ctx);
+        physics_.Shutdown();
         renderer_.Shutdown();
         audio_.ReleaseResources();
         assets_.UnloadAll();

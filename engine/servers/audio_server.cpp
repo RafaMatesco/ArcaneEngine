@@ -1,9 +1,11 @@
 #include "audio_server.h"
 #include "raylib.h"
+#include "raymath.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <unordered_set>
 #include <vector>
 
 namespace engine {
@@ -20,6 +22,7 @@ void AudioServer::Init(AssetManager& assets) {
 }
 
 void AudioServer::ReleaseResources() {
+    StopSceneAudio();
     if (!assets_) return;
     if (activeBgm_.IsValid()) {
         assets_->Release(activeBgm_);
@@ -132,6 +135,114 @@ void AudioServer::SetMasterVolume(float volume) {
     masterVolume_ = std::clamp(volume, 0.0f, 1.0f);
     if (ready_) {
         ::SetMasterVolume(masterVolume_);
+    }
+}
+
+float AudioServer::ComputeSpatialGain(Vector3 listenerPos, Vector3 sourcePos,
+                                      float minDist, float maxDist,
+                                      float baseVolume, float listenerGain) {
+    const float dist = Vector3Distance(listenerPos, sourcePos);
+    const float mn = std::max(0.01f, minDist);
+    const float mx = std::max(mn + 0.01f, maxDist);
+    float atten = 1.0f;
+    if (dist > mn) {
+        const float t = std::clamp((dist - mn) / (mx - mn), 0.0f, 1.0f);
+        atten = (1.0f - t) * (1.0f - t);
+    }
+    return std::clamp(baseVolume * listenerGain * atten, 0.0f, 2.0f);
+}
+
+void AudioServer::StopSceneAudio() {
+    for (auto& [_, entry] : sceneSources_) {
+        if (entry.loaded) {
+            StopMusicStream(entry.stream);
+            UnloadMusicStream(entry.stream);
+            entry.loaded = false;
+        }
+    }
+    sceneSources_.clear();
+}
+
+void AudioServer::SyncSceneAudio(
+    const Scene& scene,
+    const std::function<Vector3(Entity)>& posResolver,
+    const std::function<std::string(AssetGuid)>& pathResolver,
+    Vector3 fallbackListenerPos) {
+    if (!ready_ || !pathResolver) return;
+
+    // 1. Resolve posição/ganho do AudioListener ativo (ou câmera fallback)
+    Vector3 listenerPos = fallbackListenerPos;
+    float listenerGain = 1.0f;
+    bool foundListener = false;
+    scene.ForEach<AudioListener>([&](Entity e, const AudioListener& al) {
+        if (!foundListener && al.active) {
+            listenerPos = posResolver ? posResolver(e) : WorldPosition(scene, e);
+            listenerGain = std::max(0.0f, al.gain);
+            foundListener = true;
+        }
+    });
+
+    auto entityKey = [](Entity e) -> uint64_t {
+        return (static_cast<uint64_t>(e.generation) << 32) |
+               static_cast<uint64_t>(e.index);
+    };
+
+    std::unordered_set<uint64_t> seen;
+    scene.ForEach<AudioSource>([&](Entity e, const AudioSource& src) {
+        const uint64_t key = entityKey(e);
+        seen.insert(key);
+        if (!src.clip.IsValid()) return;
+
+        auto& entry = sceneSources_[key];
+        if (!entry.loaded || !(entry.clip == src.clip)) {
+            if (entry.loaded) {
+                StopMusicStream(entry.stream);
+                UnloadMusicStream(entry.stream);
+                entry.loaded = false;
+            }
+            const std::string absPath = pathResolver(src.clip);
+            if (!absPath.empty()) {
+                Music m = LoadMusicStream(absPath.c_str());
+                if (m.ctxData != nullptr) {
+                    entry.stream = m;
+                    entry.clip = src.clip;
+                    entry.loaded = true;
+                    entry.started = false;
+                }
+            }
+        }
+        if (!entry.loaded) return;
+
+        entry.stream.looping = src.loop;
+        const Vector3 srcPos = posResolver ? posResolver(e) : WorldPosition(scene, e);
+        const float effVol = src.spatial
+                                 ? ComputeSpatialGain(listenerPos, srcPos,
+                                                      src.minDistance,
+                                                      src.maxDistance,
+                                                      src.volume, listenerGain)
+                                 : std::clamp(src.volume * listenerGain, 0.0f, 2.0f);
+        SetMusicVolume(entry.stream, effVol);
+        SetMusicPitch(entry.stream, std::clamp(src.pitch, 0.25f, 3.0f));
+
+        if (!entry.started && src.playOnStart) {
+            PlayMusicStream(entry.stream);
+            entry.started = true;
+        }
+        if (entry.started) {
+            UpdateMusicStream(entry.stream);
+        }
+    });
+
+    for (auto it = sceneSources_.begin(); it != sceneSources_.end();) {
+        if (seen.count(it->first) == 0) {
+            if (it->second.loaded) {
+                StopMusicStream(it->second.stream);
+                UnloadMusicStream(it->second.stream);
+            }
+            it = sceneSources_.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 

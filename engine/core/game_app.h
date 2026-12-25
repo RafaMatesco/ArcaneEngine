@@ -7,6 +7,7 @@
 #include "../platform/platform_window.h"
 #include "../servers/asset_manager.h"
 #include "../servers/audio_server.h"
+#include "../servers/physics_server.h"
 #include "../servers/rendering_server.h"
 
 namespace engine {
@@ -29,6 +30,7 @@ struct EngineContext {
     AssetManager& assets;
     RenderingServer& renderer;
     AudioServer& audio;
+    PhysicsServer& physics;
     bool quitRequested = false;
     TimeControl time{};
     Profiler& profiler;

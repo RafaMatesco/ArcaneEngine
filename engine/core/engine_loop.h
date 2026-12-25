@@ -8,6 +8,7 @@
 #include "../platform/platform_window.h"
 #include "../servers/asset_manager.h"
 #include "../servers/audio_server.h"
+#include "../servers/physics_server.h"
 #include "../servers/rendering_server.h"
 
 namespace engine {
@@ -31,6 +32,7 @@ private:
     AssetManager assets_{};
     RenderingServer renderer_{};
     AudioServer audio_{};
+    PhysicsServer physics_{};
     Profiler profiler_{};
 };
 

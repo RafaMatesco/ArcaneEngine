@@ -1,6 +1,12 @@
 #pragma once
 
 #include "asset_manager.h"
+#include "../scene/components.h"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace engine {
@@ -48,12 +54,33 @@ public:
     void SetMasterVolume(float volume);
     float GetMasterVolume() const { return masterVolume_; }
 
+    // Atenuação linear-suave por distância (testável headless).
+    static float ComputeSpatialGain(Vector3 listenerPos, Vector3 sourcePos,
+                                    float minDist, float maxDist,
+                                    float baseVolume, float listenerGain = 1.0f);
+
+    // Sincroniza componentes AudioSource e AudioListener da Scene em tempo real.
+    void SyncSceneAudio(
+        const Scene& scene,
+        const std::function<Vector3(Entity)>& posResolver,
+        const std::function<std::string(AssetGuid)>& pathResolver,
+        Vector3 fallbackListenerPos = {0.0f, 0.0f, 0.0f});
+    void StopSceneAudio();
+
 private:
+    struct SceneAudioEntry {
+        AssetGuid clip{};
+        Music stream{};
+        bool loaded = false;
+        bool started = false;
+    };
+
     SoundHandle GenerateTone(const ProceduralToneDesc& desc);
 
     AssetManager* assets_ = nullptr;
     std::vector<SoundHandle> ownedSfx_;
     MusicHandle activeBgm_{};
+    std::unordered_map<uint64_t, SceneAudioEntry> sceneSources_;
     float masterVolume_ = 0.8f;
     bool ready_ = false;
 };

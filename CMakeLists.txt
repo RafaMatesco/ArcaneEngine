@@ -29,6 +29,28 @@ if (NOT TARGET nlohmann_json::nlohmann_json)
     FetchContent_MakeAvailable(nlohmann_json)
 endif()
 
+# Jolt Physics (backend de física 3D, MIT, C++20, PRIVATE — não vaza para headers públicos).
+if (NOT TARGET Jolt)
+    include(FetchContent)
+    set(TARGET_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+    set(TARGET_HELLO_WORLD OFF CACHE BOOL "" FORCE)
+    set(TARGET_PERFORMANCE_TEST OFF CACHE BOOL "" FORCE)
+    set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
+    set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+    set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
+    set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        JoltPhysics
+        GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
+        GIT_TAG v5.2.0
+        GIT_SHALLOW TRUE
+        SOURCE_SUBDIR Build
+    )
+    FetchContent_MakeAvailable(JoltPhysics)
+endif()
+
 add_library(arcane_engine STATIC
     engine/platform/platform_window.cpp
     engine/platform/crash_log.cpp
@@ -36,13 +58,17 @@ add_library(arcane_engine STATIC
     engine/servers/asset_manager.cpp
     engine/servers/audio_server.cpp
     engine/servers/rendering_server.cpp
+    engine/servers/physics_server.cpp
     engine/servers/debug_draw.cpp
     engine/core/engine_loop.cpp
     engine/platform/file_io.cpp
     engine/platform/file_dialog.cpp
     engine/assets/asset_database.cpp
     engine/assets/asset_watcher.cpp
+    engine/assets/project_config.cpp
     engine/scene/scene_serializer.cpp
+    engine/scene/scene_schema.cpp
+    engine/ui/hud_renderer.cpp
 )
 
 # Raiz do repo é PUBLIC: consumidores incluem "engine/core/game_app.h".
@@ -52,7 +78,7 @@ target_include_directories(arcane_engine
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/engine
 )
 
-target_link_libraries(arcane_engine PUBLIC raylib PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(arcane_engine PUBLIC raylib PRIVATE nlohmann_json::nlohmann_json Jolt)
 if (WIN32)
     target_link_libraries(arcane_engine PRIVATE comdlg32)
 endif()
@@ -66,11 +92,25 @@ endif()
 # Editor (ImGui). Alvo separado: depende da engine, nunca o contrário.
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     option(ARCANE_BUILD_EDITOR "Compila o arcane_editor" ON)
+    option(ARCANE_BUILD_PLAYER "Compila o runtime standalone arcane_player" ON)
+    option(ARCANE_BUILD_CLI    "Compila a CLI/MCP arcane_cli" ON)
 else()
     option(ARCANE_BUILD_EDITOR "Compila o arcane_editor" OFF)
+    option(ARCANE_BUILD_PLAYER "Compila o runtime standalone arcane_player" OFF)
+    option(ARCANE_BUILD_CLI    "Compila a CLI/MCP arcane_cli" OFF)
 endif()
 if (ARCANE_BUILD_EDITOR)
     add_subdirectory(editor)
+endif()
+
+if (ARCANE_BUILD_PLAYER)
+    add_executable(arcane_player player/main.cpp)
+    target_link_libraries(arcane_player PRIVATE arcane_engine)
+endif()
+
+if (ARCANE_BUILD_CLI)
+    add_executable(arcane_cli cli/main.cpp)
+    target_link_libraries(arcane_cli PRIVATE arcane_engine nlohmann_json::nlohmann_json)
 endif()
 
 if (ARCANE_BUILD_TESTS)

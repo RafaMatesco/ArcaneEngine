@@ -1,10 +1,12 @@
 #include "rendering_server.h"
 #include "raymath.h"
+#include "rlgl.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 
 namespace engine {
 
@@ -78,6 +80,12 @@ uniform sampler2D texture0;
 uniform vec4 colDiffuse;
 uniform vec3 viewPos;
 uniform vec3 lightDir;
+uniform vec3 dirLightColor;
+uniform float dirLightIntensity;
+uniform int pointLightCount;
+uniform vec3 pointLightPos[8];
+uniform vec3 pointLightColor[8];
+uniform vec2 pointLightParams[8]; // x = range, y = intensity
 uniform int ignoreVertexColor;
 
 out vec4 finalColor;
@@ -104,14 +112,32 @@ void main() {
 
     vec3 coolShadow = vec3(0.88, 0.93, 1.00);
     vec3 warmLight  = vec3(1.04, 1.01, 0.96);
-    vec3 lightTint  = mix(coolShadow, warmLight, bandLow);
+    vec3 lightTint  = mix(coolShadow, warmLight, bandLow) * dirLightColor;
+
+    vec3 pointAccum = vec3(0.0);
+    int pCount = clamp(pointLightCount, 0, 8);
+    for (int i = 0; i < pCount; ++i) {
+        vec3 toLight = pointLightPos[i] - fragPosition;
+        float d = length(toLight);
+        float rng = max(pointLightParams[i].x, 0.01);
+        if (d < rng) {
+            vec3 pL = toLight / max(d, 0.0001);
+            float atten = 1.0 - (d / rng);
+            atten = atten * atten;
+            float pNdl = max(dot(N, pL), 0.0);
+            float pToon = smoothstep(0.05, 0.35, pNdl) * 0.75 + pNdl * 0.25;
+            pointAccum += pointLightColor[i] * (pointLightParams[i].y * atten * pToon);
+        }
+    }
 
     float rim = 1.0 - max(dot(N, V), 0.0);
     float rimFactor = smoothstep(0.70, 0.93, rim) * 0.12;
 
     vec3 vCol = (ignoreVertexColor != 0) ? vec3(1.0) : fragColor.rgb;
     vec3 baseColor = texelColor.rgb * vCol * colDiffuse.rgb;
-    vec3 color = baseColor * toon * lightTint + vec3(rimFactor);
+    vec3 dirContrib = baseColor * toon * lightTint * max(dirLightIntensity, 0.0);
+    vec3 ambientFloor = baseColor * 0.18;
+    vec3 color = max(dirContrib, ambientFloor) + baseColor * pointAccum + vec3(rimFactor);
 
     float dist = length(viewPos - fragPosition);
     float fogFactor = smoothstep(85.0, 210.0, dist) * 0.55;
@@ -204,12 +230,16 @@ void RenderingServer::Init(AssetManager &assets) {
     toonShader_ = *shader;
     viewPosLoc_ = GetShaderLocation(toonShader_, "viewPos");
     lightDirLoc_ = GetShaderLocation(toonShader_, "lightDir");
+    dirLightColorLoc_ = GetShaderLocation(toonShader_, "dirLightColor");
+    dirLightIntensityLoc_ = GetShaderLocation(toonShader_, "dirLightIntensity");
+    pointLightCountLoc_ = GetShaderLocation(toonShader_, "pointLightCount");
+    pointLightPosLoc_ = GetShaderLocation(toonShader_, "pointLightPos");
+    pointLightColorLoc_ = GetShaderLocation(toonShader_, "pointLightColor");
+    pointLightParamsLoc_ = GetShaderLocation(toonShader_, "pointLightParams");
     ignoreVColLoc_ = GetShaderLocation(toonShader_, "ignoreVertexColor");
     surfaceOffsetLoc_ = GetShaderLocation(toonShader_, "surfaceOffset");
 
-    const Vector3 lightDir = Vector3Normalize(Vector3{0.52f, 0.86f, 0.42f});
-    const float lightValues[3] = {lightDir.x, lightDir.y, lightDir.z};
-    SetShaderValue(toonShader_, lightDirLoc_, lightValues, SHADER_UNIFORM_VEC3);
+    ResetDefaultLights();
     int one = 1;
     SetShaderValue(toonShader_, ignoreVColLoc_, &one, SHADER_UNIFORM_INT);
     float zeroOffset = 0.0f;
@@ -341,6 +371,382 @@ void RenderingServer::UnloadRemappedAnimation(ModelAnimation &anim) {
   }
   anim.boneCount = 0;
   anim.frameCount = 0;
+}
+
+void RenderingServer::UpdateSkinnedModel(Model &model,
+                                         const ModelAnimation &anim,
+                                         int frame) {
+  if (anim.frameCount <= 0 || !anim.bones || !anim.framePoses)
+    return;
+
+  UpdateModelAnimationBones(model, anim, frame);
+
+  for (int m = 0; m < model.meshCount; ++m) {
+    Mesh &mesh = model.meshes[m];
+    if (!mesh.vertices || !mesh.animVertices || !mesh.boneIds ||
+        !mesh.boneWeights || !mesh.boneMatrices || mesh.vertexCount <= 0) {
+      continue;
+    }
+
+    bool updated = false;
+    const int vValues = mesh.vertexCount * 3;
+    int boneCounter = 0;
+    const bool hasNormals = (mesh.normals != nullptr && mesh.animNormals != nullptr);
+
+    for (int v = 0; v < vValues; v += 3) {
+      float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+      float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+
+      const float baseVx = mesh.vertices[v];
+      const float baseVy = mesh.vertices[v + 1];
+      const float baseVz = mesh.vertices[v + 2];
+      const float baseNx = hasNormals ? mesh.normals[v] : 0.0f;
+      const float baseNy = hasNormals ? mesh.normals[v + 1] : 0.0f;
+      const float baseNz = hasNormals ? mesh.normals[v + 2] : 0.0f;
+
+      for (int j = 0; j < 4; ++j, ++boneCounter) {
+        const float w = mesh.boneWeights[boneCounter];
+        if (w == 0.0f)
+          continue;
+        const int boneId = mesh.boneIds[boneCounter];
+        if (boneId < 0 || boneId >= mesh.boneCount)
+          continue;
+
+        const Matrix &bm = mesh.boneMatrices[boneId];
+        // Posição: transformação afim completa (4x4)
+        vx += (bm.m0 * baseVx + bm.m4 * baseVy + bm.m8 * baseVz + bm.m12) * w;
+        vy += (bm.m1 * baseVx + bm.m5 * baseVy + bm.m9 * baseVz + bm.m13) * w;
+        vz += (bm.m2 * baseVx + bm.m6 * baseVy + bm.m10 * baseVz + bm.m14) * w;
+        updated = true;
+
+        // Normal: apenas parte linear 3x3 (sem translação m12/m13/m14!)
+        if (hasNormals) {
+          nx += (bm.m0 * baseNx + bm.m4 * baseNy + bm.m8 * baseNz) * w;
+          ny += (bm.m1 * baseNx + bm.m5 * baseNy + bm.m9 * baseNz) * w;
+          nz += (bm.m2 * baseNx + bm.m6 * baseNy + bm.m10 * baseNz) * w;
+        }
+      }
+
+      mesh.animVertices[v] = vx;
+      mesh.animVertices[v + 1] = vy;
+      mesh.animVertices[v + 2] = vz;
+
+      if (hasNormals) {
+        const float lenSq = nx * nx + ny * ny + nz * nz;
+        if (lenSq > 1e-10f) {
+          const float invLen = 1.0f / std::sqrt(lenSq);
+          mesh.animNormals[v] = nx * invLen;
+          mesh.animNormals[v + 1] = ny * invLen;
+          mesh.animNormals[v + 2] = nz * invLen;
+        } else {
+          mesh.animNormals[v] = baseNx;
+          mesh.animNormals[v + 1] = baseNy;
+          mesh.animNormals[v + 2] = baseNz;
+        }
+      }
+    }
+
+    if (updated && mesh.vboId != nullptr) {
+      if (mesh.vboId[0] != 0) {
+        rlUpdateVertexBuffer(mesh.vboId[0], mesh.animVertices,
+                             mesh.vertexCount * 3 * sizeof(float), 0);
+      }
+      if (hasNormals && mesh.vboId[2] != 0) {
+        rlUpdateVertexBuffer(mesh.vboId[2], mesh.animNormals,
+                             mesh.vertexCount * 3 * sizeof(float), 0);
+      }
+    }
+  }
+}
+
+namespace {
+
+struct OccluderTri {
+  Vector3 a, b, c;
+  Vector3 normal;
+};
+
+struct CellKey {
+  int32_t x, y, z;
+  bool operator==(const CellKey &o) const {
+    return x == o.x && y == o.y && z == o.z;
+  }
+};
+
+struct CellKeyHash {
+  size_t operator()(const CellKey &k) const noexcept {
+    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(k.x)) *
+                 73856093ull;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.y)) * 19349663ull;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.z)) * 83492791ull;
+    return static_cast<size_t>(h);
+  }
+};
+
+Vector3 ClosestPointOnTriangle(const Vector3 &p, const Vector3 &a,
+                               const Vector3 &b, const Vector3 &c) {
+  const Vector3 ab = Vector3Subtract(b, a);
+  const Vector3 ac = Vector3Subtract(c, a);
+  const Vector3 ap = Vector3Subtract(p, a);
+  const float d1 = Vector3DotProduct(ab, ap);
+  const float d2 = Vector3DotProduct(ac, ap);
+  if (d1 <= 0.0f && d2 <= 0.0f)
+    return a;
+
+  const Vector3 bp = Vector3Subtract(p, b);
+  const float d3 = Vector3DotProduct(ab, bp);
+  const float d4 = Vector3DotProduct(ac, bp);
+  if (d3 >= 0.0f && d4 <= d3)
+    return b;
+
+  const float vc = d1 * d4 - d3 * d2;
+  if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+    const float v = d1 / (d1 - d3);
+    return Vector3Add(a, Vector3Scale(ab, v));
+  }
+
+  const Vector3 cp = Vector3Subtract(p, c);
+  const float d5 = Vector3DotProduct(ab, cp);
+  const float d6 = Vector3DotProduct(ac, cp);
+  if (d6 >= 0.0f && d5 <= d6)
+    return c;
+
+  const float vb = d5 * d2 - d1 * d6;
+  if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+    const float w = d2 / (d2 - d6);
+    return Vector3Add(a, Vector3Scale(ac, w));
+  }
+
+  const float va = d3 * d6 - d5 * d4;
+  if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+    const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+    return Vector3Add(b, Vector3Scale(Vector3Subtract(c, b), w));
+  }
+
+  const float denom = 1.0f / (va + vb + vc);
+  const float v = vb * denom;
+  const float w = vc * denom;
+  return Vector3Add(a, Vector3Add(Vector3Scale(ab, v), Vector3Scale(ac, w)));
+}
+
+} // namespace
+
+void RenderingServer::ComputeOcclusionMaskIndices(
+    const Model &baseModel, const OccluderInput *occluders,
+    size_t occluderCount, const OcclusionMaskParams &params,
+    std::vector<std::vector<unsigned short>> &outIndices,
+    std::vector<bool> &outSubmeshMasked) {
+  outIndices.assign(static_cast<size_t>(std::max(0, baseModel.meshCount)), {});
+  outSubmeshMasked.assign(static_cast<size_t>(std::max(0, baseModel.meshCount)),
+                          false);
+
+  if (baseModel.meshCount <= 0 || !baseModel.meshes || !occluders ||
+      occluderCount == 0) {
+    return;
+  }
+
+  constexpr float kCellSize = 0.06f;
+  const float invCell = 1.0f / kCellSize;
+  auto toCell = [invCell](float v) -> int32_t {
+    return static_cast<int32_t>(std::floor(v * invCell));
+  };
+
+  std::vector<OccluderTri> tris;
+  std::unordered_map<CellKey, std::vector<uint32_t>, CellKeyHash> grid;
+
+  for (size_t oi = 0; oi < occluderCount; ++oi) {
+    const Model *om = occluders[oi].model;
+    if (!om || !om->meshes)
+      continue;
+    const uint32_t hideMask = occluders[oi].hiddenMeshMask;
+
+    for (int m = 0; m < om->meshCount; ++m) {
+      if (m < 32 && ((hideMask >> m) & 1u))
+        continue;
+      const Mesh &mesh = om->meshes[m];
+      if (!mesh.vertices || !mesh.normals || mesh.vertexCount <= 0 ||
+          mesh.triangleCount <= 0) {
+        continue;
+      }
+
+      const int triCount = mesh.triangleCount;
+      for (int t = 0; t < triCount; ++t) {
+        const int i0 = mesh.indices ? mesh.indices[t * 3 + 0] : (t * 3 + 0);
+        const int i1 = mesh.indices ? mesh.indices[t * 3 + 1] : (t * 3 + 1);
+        const int i2 = mesh.indices ? mesh.indices[t * 3 + 2] : (t * 3 + 2);
+        if (i0 >= mesh.vertexCount || i1 >= mesh.vertexCount ||
+            i2 >= mesh.vertexCount) {
+          continue;
+        }
+
+        const Vector3 a{mesh.vertices[i0 * 3], mesh.vertices[i0 * 3 + 1],
+                        mesh.vertices[i0 * 3 + 2]};
+        const Vector3 b{mesh.vertices[i1 * 3], mesh.vertices[i1 * 3 + 1],
+                        mesh.vertices[i1 * 3 + 2]};
+        const Vector3 c{mesh.vertices[i2 * 3], mesh.vertices[i2 * 3 + 1],
+                        mesh.vertices[i2 * 3 + 2]};
+
+        const Vector3 nSum{
+            mesh.normals[i0 * 3] + mesh.normals[i1 * 3] + mesh.normals[i2 * 3],
+            mesh.normals[i0 * 3 + 1] + mesh.normals[i1 * 3 + 1] +
+                mesh.normals[i2 * 3 + 1],
+            mesh.normals[i0 * 3 + 2] + mesh.normals[i1 * 3 + 2] +
+                mesh.normals[i2 * 3 + 2]};
+        const float nLenSq = Vector3LengthSqr(nSum);
+        if (nLenSq < 1e-10f)
+          continue;
+        const Vector3 n = Vector3Scale(nSum, 1.0f / std::sqrt(nLenSq));
+
+        const uint32_t triIdx = static_cast<uint32_t>(tris.size());
+        tris.push_back(OccluderTri{a, b, c, n});
+
+        const int32_t x0 = toCell(std::min({a.x, b.x, c.x}));
+        const int32_t x1 = toCell(std::max({a.x, b.x, c.x}));
+        const int32_t y0 = toCell(std::min({a.y, b.y, c.y}));
+        const int32_t y1 = toCell(std::max({a.y, b.y, c.y}));
+        const int32_t z0 = toCell(std::min({a.z, b.z, c.z}));
+        const int32_t z1 = toCell(std::max({a.z, b.z, c.z}));
+        for (int32_t gx = x0; gx <= x1; ++gx) {
+          for (int32_t gy = y0; gy <= y1; ++gy) {
+            for (int32_t gz = z0; gz <= z1; ++gz) {
+              grid[CellKey{gx, gy, gz}].push_back(triIdx);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (tris.empty())
+    return;
+
+  const float maxTangSq = params.maxTangentDist * params.maxTangentDist;
+  const int minCovered = std::clamp(params.minCoveredVerts, 1, 3);
+  std::vector<uint8_t> covered;
+
+  for (int m = 0; m < baseModel.meshCount; ++m) {
+    const Mesh &mesh = baseModel.meshes[m];
+    if (!mesh.vertices || !mesh.normals || !mesh.indices ||
+        mesh.vertexCount <= 0 || mesh.triangleCount <= 0) {
+      continue;
+    }
+
+    covered.assign(static_cast<size_t>(mesh.vertexCount), 0);
+    for (int v = 0; v < mesh.vertexCount; ++v) {
+      const Vector3 bp{mesh.vertices[v * 3], mesh.vertices[v * 3 + 1],
+                       mesh.vertices[v * 3 + 2]};
+      const Vector3 bn{mesh.normals[v * 3], mesh.normals[v * 3 + 1],
+                       mesh.normals[v * 3 + 2]};
+
+      const int32_t cx = toCell(bp.x);
+      const int32_t cy = toCell(bp.y);
+      const int32_t cz = toCell(bp.z);
+      bool isCov = false;
+
+      for (int32_t dx = -1; dx <= 1 && !isCov; ++dx) {
+        for (int32_t dy = -1; dy <= 1 && !isCov; ++dy) {
+          for (int32_t dz = -1; dz <= 1 && !isCov; ++dz) {
+            auto it = grid.find(CellKey{cx + dx, cy + dy, cz + dz});
+            if (it == grid.end())
+              continue;
+            for (uint32_t triIdx : it->second) {
+              const OccluderTri &tri = tris[triIdx];
+              if (Vector3DotProduct(bn, tri.normal) < params.minNormalDot)
+                continue;
+              const Vector3 q =
+                  ClosestPointOnTriangle(bp, tri.a, tri.b, tri.c);
+              const Vector3 diff = Vector3Subtract(bp, q);
+              const float vn = Vector3DotProduct(diff, tri.normal);
+              if (vn < -params.maxInsideDist || vn > params.maxOutsideDist)
+                continue;
+              const Vector3 tang =
+                  Vector3Subtract(diff, Vector3Scale(tri.normal, vn));
+              if (Vector3LengthSqr(tang) <= maxTangSq) {
+                isCov = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      covered[static_cast<size_t>(v)] = isCov ? 1 : 0;
+    }
+
+    std::vector<unsigned short> filtered;
+    filtered.reserve(static_cast<size_t>(mesh.triangleCount) * 3);
+    int hiddenCount = 0;
+    for (int t = 0; t < mesh.triangleCount; ++t) {
+      const unsigned short i0 = mesh.indices[t * 3 + 0];
+      const unsigned short i1 = mesh.indices[t * 3 + 1];
+      const unsigned short i2 = mesh.indices[t * 3 + 2];
+      const int covVerts =
+          static_cast<int>(covered[i0]) + static_cast<int>(covered[i1]) +
+          static_cast<int>(covered[i2]);
+      if (covVerts >= minCovered) {
+        ++hiddenCount;
+        continue;
+      }
+      filtered.push_back(i0);
+      filtered.push_back(i1);
+      filtered.push_back(i2);
+    }
+
+    if (hiddenCount > 0) {
+      outSubmeshMasked[static_cast<size_t>(m)] = true;
+      outIndices[static_cast<size_t>(m)] = std::move(filtered);
+    }
+  }
+}
+
+ModelOcclusionMask RenderingServer::BuildOcclusionMaskGPU(
+    const Model &baseModel, const OccluderInput *occluders,
+    size_t occluderCount, const OcclusionMaskParams &params) {
+  ModelOcclusionMask mask;
+  if (baseModel.meshCount <= 0 || !baseModel.meshes)
+    return mask;
+
+  std::vector<std::vector<unsigned short>> filteredIndices;
+  std::vector<bool> submeshMasked;
+  ComputeOcclusionMaskIndices(baseModel, occluders, occluderCount, params,
+                              filteredIndices, submeshMasked);
+
+  bool anyMasked = false;
+  for (bool b : submeshMasked) {
+    if (b) {
+      anyMasked = true;
+      break;
+    }
+  }
+  if (!anyMasked)
+    return mask;
+
+  mask.submeshes.resize(static_cast<size_t>(baseModel.meshCount));
+  for (int m = 0; m < baseModel.meshCount; ++m) {
+    const size_t idx = static_cast<size_t>(m);
+    if (!submeshMasked[idx])
+      continue;
+    auto &sub = mask.submeshes[idx];
+    sub.masked = true;
+    sub.triangleCount = static_cast<int>(filteredIndices[idx].size() / 3);
+    if (!filteredIndices[idx].empty()) {
+      sub.eboId = rlLoadVertexBufferElement(
+          filteredIndices[idx].data(),
+          static_cast<int>(filteredIndices[idx].size() *
+                           sizeof(unsigned short)),
+          false);
+    }
+  }
+  return mask;
+}
+
+void RenderingServer::UnloadOcclusionMaskGPU(ModelOcclusionMask &mask) {
+  for (auto &sub : mask.submeshes) {
+    if (sub.eboId != 0) {
+      rlUnloadVertexBuffer(sub.eboId);
+      sub.eboId = 0;
+    }
+  }
+  mask.submeshes.clear();
 }
 
 RigHandle RenderingServer::LoadRig(const RigLoadDesc &desc) {
@@ -496,6 +902,30 @@ RenderingServer::SkinnedRigResource *RenderingServer::GetRig(RigHandle h) {
 // ---------------------------------------------------------------- Scene
 // Submission & Culling
 
+void RenderingServer::SetDirectionalLight(const DirectionalLightData &light) {
+  dirLight_ = light;
+  if (Vector3LengthSqr(dirLight_.direction) > 1e-6f) {
+    dirLight_.direction = Vector3Normalize(dirLight_.direction);
+  } else {
+    dirLight_.direction = Vector3Normalize(Vector3{0.52f, 0.86f, 0.42f});
+  }
+}
+
+void RenderingServer::SetPointLights(const PointLightData *lights, int count) {
+  pointLightCount_ =
+      (lights && count > 0) ? std::min(count, kMaxPointLights) : 0;
+  for (int i = 0; i < pointLightCount_; ++i) {
+    pointLights_[static_cast<size_t>(i)] = lights[i];
+  }
+}
+
+void RenderingServer::ResetDefaultLights() {
+  dirLight_ = DirectionalLightData{
+      Vector3Normalize(Vector3{0.52f, 0.86f, 0.42f}),
+      Color{255, 255, 255, 255}, 1.0f};
+  pointLightCount_ = 0;
+}
+
 void RenderingServer::BeginScene(const Camera3D &camera, Color skyClearColor,
                                  int viewportWidth, int viewportHeight) {
   debug_.Clear(); // descarta submissões de frames sem ExecuteScenePasses
@@ -611,7 +1041,7 @@ void RenderingServer::AnimateRigIfNeeded(SkinnedRigResource &rig,
   if (rig.lastAnimatedClip == c && rig.lastAnimatedFrame == frame) {
     return; // Pose já está aplicada nos buffers do modelo neste frame!
   }
-  UpdateModelAnimation(*rig.model, rig.clips[clipIdx], frame);
+  UpdateSkinnedModel(*rig.model, rig.clips[clipIdx], frame);
   rig.lastAnimatedClip = c;
   rig.lastAnimatedFrame = frame;
   ++currentStats_.skinningUpdates;
@@ -644,7 +1074,9 @@ void RenderingServer::ExecuteOpaqueSceneryPass() {
       SetShaderValue(toonShader_, surfaceOffsetLoc_, &currentOffset,
                      SHADER_UNIFORM_FLOAT);
     }
-    if (cmd.hiddenMeshMask == 0) {
+    const bool hasMask =
+        (cmd.occlusionMask != nullptr && cmd.occlusionMask->IsActive());
+    if (cmd.hiddenMeshMask == 0 && !hasMask) {
       DrawModelEx(*cachedModel, cmd.position, cmd.rotationAxis, cmd.rotationDeg,
                   cmd.scale, cmd.tint);
     } else {
@@ -662,7 +1094,32 @@ void RenderingServer::ExecuteOpaqueSceneryPass() {
           continue;
         Material mat = cachedModel->materials[cachedModel->meshMaterial[m]];
         mat.maps[MATERIAL_MAP_DIFFUSE].color = cmd.tint;
-        DrawMesh(cachedModel->meshes[m], mat, matTransform);
+
+        const Mesh &mesh = cachedModel->meshes[m];
+        if (hasMask &&
+            static_cast<size_t>(m) < cmd.occlusionMask->submeshes.size() &&
+            cmd.occlusionMask->submeshes[static_cast<size_t>(m)].masked) {
+          const auto &sub =
+              cmd.occlusionMask->submeshes[static_cast<size_t>(m)];
+          if (sub.triangleCount <= 0 || sub.eboId == 0)
+            continue;
+          Mesh maskedMesh = mesh;
+          maskedMesh.triangleCount = sub.triangleCount;
+          if (mesh.vaoId > 0) {
+            rlEnableVertexArray(mesh.vaoId);
+            rlEnableVertexBufferElement(sub.eboId);
+            rlDisableVertexArray();
+          }
+          DrawMesh(maskedMesh, mat, matTransform);
+          if (mesh.vaoId > 0 && mesh.vboId != nullptr) {
+            rlEnableVertexArray(mesh.vaoId);
+            rlEnableVertexBufferElement(
+                mesh.vboId[RL_DEFAULT_SHADER_ATTRIB_LOCATION_INDICES]);
+            rlDisableVertexArray();
+          }
+        } else {
+          DrawMesh(mesh, mat, matTransform);
+        }
       }
     }
   }
@@ -821,6 +1278,41 @@ void RenderingServer::ExecuteScenePasses() {
                                  activeCamera_.position.y,
                                  activeCamera_.position.z};
     SetShaderValue(toonShader_, viewPosLoc_, viewValues, SHADER_UNIFORM_VEC3);
+
+    const float ld[3] = {dirLight_.direction.x, dirLight_.direction.y,
+                         dirLight_.direction.z};
+    SetShaderValue(toonShader_, lightDirLoc_, ld, SHADER_UNIFORM_VEC3);
+    const float lc[3] = {dirLight_.color.r / 255.0f, dirLight_.color.g / 255.0f,
+                         dirLight_.color.b / 255.0f};
+    SetShaderValue(toonShader_, dirLightColorLoc_, lc, SHADER_UNIFORM_VEC3);
+    SetShaderValue(toonShader_, dirLightIntensityLoc_, &dirLight_.intensity,
+                   SHADER_UNIFORM_FLOAT);
+
+    SetShaderValue(toonShader_, pointLightCountLoc_, &pointLightCount_,
+                   SHADER_UNIFORM_INT);
+    if (pointLightCount_ > 0) {
+      float pPos[kMaxPointLights * 3]{};
+      float pCol[kMaxPointLights * 3]{};
+      float pPar[kMaxPointLights * 2]{};
+      for (int i = 0; i < pointLightCount_; ++i) {
+        const auto &pl = pointLights_[static_cast<size_t>(i)];
+        pPos[i * 3 + 0] = pl.position.x;
+        pPos[i * 3 + 1] = pl.position.y;
+        pPos[i * 3 + 2] = pl.position.z;
+        pCol[i * 3 + 0] = pl.color.r / 255.0f;
+        pCol[i * 3 + 1] = pl.color.g / 255.0f;
+        pCol[i * 3 + 2] = pl.color.b / 255.0f;
+        pPar[i * 2 + 0] = pl.range;
+        pPar[i * 2 + 1] = pl.intensity;
+      }
+      SetShaderValueV(toonShader_, pointLightPosLoc_, pPos, SHADER_UNIFORM_VEC3,
+                      pointLightCount_);
+      SetShaderValueV(toonShader_, pointLightColorLoc_, pCol,
+                      SHADER_UNIFORM_VEC3, pointLightCount_);
+      SetShaderValueV(toonShader_, pointLightParamsLoc_, pPar,
+                      SHADER_UNIFORM_VEC2, pointLightCount_);
+    }
+
     int one = 1;
     SetShaderValue(toonShader_, ignoreVColLoc_, &one, SHADER_UNIFORM_INT);
     BeginShaderMode(toonShader_);

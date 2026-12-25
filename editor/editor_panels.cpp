@@ -171,6 +171,10 @@ void EditorApp::DrawMenuBar(engine::EngineContext &ctx) {
   if (ImGui::BeginMenu("Visualizar")) {
     if (ImGui::MenuItem("Grade 3D", nullptr, &showGrid_))
       viewportDirty_ = true;
+    if (ImGui::MenuItem("Colisores / Hitboxes 3D", nullptr, &showColliders_))
+      viewportDirty_ = true;
+    if (ImGui::MenuItem("Camadas de Colisão..."))
+      openCollisionLayersModal_ = true;
     if (ImGui::MenuItem("Snap de Gizmo", nullptr, &gizmo_.snapEnabled)) {
     }
     if (ImGui::MenuItem("Forçar Redesenho do Viewport"))
@@ -273,8 +277,13 @@ void EditorApp::DrawViewportPanel(engine::EngineContext &ctx) {
       ImGui::SameLine();
       ImGui::Checkbox("Snap", &gizmo_.snapEnabled);
       ImGui::SameLine();
-      if (ImGui::Checkbox("Anim", &animPreviewEnabled_))
+      if (ImGui::Checkbox("Anim", &animPreviewEnabled_)) {
+        if (animPreviewEnabled_) {
+          scene_.ForEach<engine::Animator>(
+              [](Entity, engine::Animator &a) { a.playing = true; });
+        }
         viewportDirty_ = true;
+      }
       if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Rodar preview de animações no modo Editing");
       ImGui::EndDisabled();
@@ -296,6 +305,9 @@ void EditorApp::DrawViewportPanel(engine::EngineContext &ctx) {
         if (ImGui::SmallButton(ctx.time.paused ? "Retomar" : "Pausar")) {
           ctx.time.paused = !ctx.time.paused;
         }
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Câmera Jogo", &useGameCameraInPlay_))
+          viewportDirty_ = true;
         ImGui::SameLine();
         ImGui::BeginDisabled(!ctx.time.paused);
         if (ImGui::SmallButton("Step"))
@@ -364,6 +376,7 @@ void EditorApp::DrawViewportPanel(engine::EngineContext &ctx) {
           const Matrix parentWorld = parent.IsValid()
                                          ? ResolveEntityWorldMatrix(parent)
                                          : MatrixIdentity();
+          const Vector3 prevPos = t->position;
           const GizmoResult gr =
               gizmo_.Update(camera_, vpW_, vpH_, localMouse, lmbPressed,
                             lmbDown, ImGui::GetIO().KeyCtrl, *t, parentWorld);
@@ -373,6 +386,15 @@ void EditorApp::DrawViewportPanel(engine::EngineContext &ctx) {
             viewportDirty_ = true;
           }
           if (gr.changed) {
+            if (gizmo_.mode == GizmoMode::Translate &&
+                HasParentMeshCollider(selected_)) {
+              if (IsMeshColliderAnchorChild(selected_)) {
+                const Vector3 delta = Vector3Subtract(t->position, prevPos);
+                MoveConnectedMagneticSiblings(selected_, prevPos, delta);
+              } else if (!ImGui::GetIO().KeyAlt) {
+                ApplyMagneticSnapToChild(selected_, false);
+              }
+            }
             sceneDirty_ = true;
             viewportDirty_ = true;
           }
@@ -470,8 +492,10 @@ void EditorApp::DrawEntityNode(Entity e) {
     if (const ImGuiPayload *p = ImGui::AcceptDragDropPayload(kPayloadEntity)) {
       if (p->DataSize == sizeof(Entity)) {
         const Entity dragged = *static_cast<const Entity *>(p->Data);
-        if (scene_.SetParent(dragged, e))
+        if (scene_.SetParent(dragged, e)) {
+          ApplyMagneticSnapToChild(dragged, true);
           CommitEdit();
+        }
       }
     }
     if (const ImGuiPayload *p =
@@ -770,7 +794,9 @@ void EditorApp::DrawAnimatorInspector(Entity e, engine::Animator &anim) {
 
       if (ImGui::SmallButton(anim.playing ? "Pausar##anim" : "Tocar##anim")) {
         anim.playing = !anim.playing;
-        viewportDirty_ = true;
+        if (anim.playing)
+          animPreviewEnabled_ = true;
+        AfterWidget(true);
       }
       ImGui::SameLine();
       ImGui::TextDisabled("Frame %d / %d (%.2fs)", curFrame,
@@ -920,9 +946,35 @@ void EditorApp::DrawInspector() {
               ImVec4(0.95f, 0.78f, 0.30f, 1.0f),
               "Controlado por BoneAttachment (use offsets ou Gizmo 3D)");
         }
+        const bool magnetSnap = !lockedByBone && HasParentMeshCollider(selected_);
+        const bool isAnchor = magnetSnap && IsMeshColliderAnchorChild(selected_);
+        if (isAnchor) {
+          ImGui::TextColored(
+              ImVec4(0.35f, 0.90f, 0.65f, 1.0f),
+              "Peça âncora (original): mover arrasta todas as peças encaixadas");
+        } else if (magnetSnap) {
+          ImGui::TextColored(
+              ImVec4(0.35f, 0.85f, 0.95f, 1.0f),
+              "Imã ativo: aproxime para encaixar (afaste ou segure Alt para mover livre)");
+        }
         ImGui::BeginDisabled(lockedByBone);
+        const Vector3 prevPos =
+            static_cast<const engine::Transform3D *>(comp)->position;
         for (const PropInfo &p : ti.props)
           DrawProperty(p, comp);
+        if (isAnchor) {
+          const Vector3 curPos =
+              static_cast<const engine::Transform3D *>(comp)->position;
+          const Vector3 delta = Vector3Subtract(curPos, prevPos);
+          if (Vector3LengthSqr(delta) > 1e-8f) {
+            MoveConnectedMagneticSiblings(selected_, prevPos, delta);
+          }
+        } else if (magnetSnap) {
+          if (ImGui::SmallButton("Encaixar no vizinho")) {
+            if (ApplyMagneticSnapToChild(selected_, true))
+              CommitEdit();
+          }
+        }
         ImGui::EndDisabled();
       } else if (ti.name == "Animator") {
         DrawAnimatorInspector(selected_,
@@ -956,6 +1008,17 @@ void EditorApp::DrawInspector() {
             ImGui::TreePop();
           }
         }
+      } else if (ti.name == "RigidBody") {
+        DrawRigidBodyInspector(*static_cast<engine::RigidBody *>(comp));
+      } else if (ti.name == "Collider") {
+        DrawColliderInspector(*static_cast<engine::Collider *>(comp));
+      } else if (ti.name == "CharacterController") {
+        DrawCharacterControllerInspector(
+            *static_cast<engine::CharacterController *>(comp));
+      } else if (ti.name == "LightComponent") {
+        DrawLightInspector(*static_cast<engine::LightComponent *>(comp));
+      } else if (ti.name == "BehaviorComponent") {
+        DrawBehaviorInspector(*static_cast<engine::BehaviorComponent *>(comp));
       } else {
         for (const PropInfo &p : ti.props)
           DrawProperty(p, comp);
@@ -1695,6 +1758,519 @@ void EditorApp::DrawModals() {
     }
     ImGui::EndPopup();
   }
+
+  // Modal de edição dos nomes das 32 camadas de colisão do projeto
+  if (openCollisionLayersModal_) {
+    ImGui::OpenPopup("Camadas de Colisão");
+    openCollisionLayersModal_ = false;
+  }
+  if (ImGui::BeginPopupModal("Camadas de Colisão", nullptr,
+                             ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::TextDisabled(
+        "Edite os nomes das 32 camadas de colisão (salvo em .arcane/physics_layers.json).");
+    ImGui::Separator();
+    if (ctx_ && ImGui::BeginChild("layers_list", ImVec2(380.0f, 360.0f), true)) {
+      auto &layers = ctx_->physics.Layers();
+      for (int i = 0; i < engine::kMaxCollisionLayers; ++i) {
+        char buf[64]{};
+        std::snprintf(buf, sizeof(buf), "%s", layers.names[i].c_str());
+        char lbl[32];
+        std::snprintf(lbl, sizeof(lbl), "Layer %02d##cl_%d", i, i);
+        if (ImGui::InputText(lbl, buf, sizeof(buf))) {
+          layers.names[i] = buf;
+        }
+      }
+      ImGui::EndChild();
+    }
+    ImGui::Spacing();
+    if (ImGui::Button("Salvar", ImVec2(110.0f, 0.0f))) {
+      if (ctx_) {
+        ctx_->physics.Layers().Save(projectDir_ / ".arcane" /
+                                    "physics_layers.json");
+        SetStatus("Camadas de colisão salvas");
+      }
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Fechar", ImVec2(110.0f, 0.0f))) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+}
+
+// ------------------------------------------------------------------
+// Inspetores e DebugDraw de Física (Etapa 3)
+
+namespace {
+
+void DrawOrientedWireBox(engine::DebugDraw &dd, const Matrix &world,
+                         Vector3 localCenter, Vector3 halfExtents, Color col) {
+  const Vector3 c[8] = {
+      Vector3Transform({localCenter.x - halfExtents.x,
+                        localCenter.y - halfExtents.y,
+                        localCenter.z - halfExtents.z},
+                       world),
+      Vector3Transform({localCenter.x + halfExtents.x,
+                        localCenter.y - halfExtents.y,
+                        localCenter.z - halfExtents.z},
+                       world),
+      Vector3Transform({localCenter.x + halfExtents.x,
+                        localCenter.y + halfExtents.y,
+                        localCenter.z - halfExtents.z},
+                       world),
+      Vector3Transform({localCenter.x - halfExtents.x,
+                        localCenter.y + halfExtents.y,
+                        localCenter.z - halfExtents.z},
+                       world),
+      Vector3Transform({localCenter.x - halfExtents.x,
+                        localCenter.y - halfExtents.y,
+                        localCenter.z + halfExtents.z},
+                       world),
+      Vector3Transform({localCenter.x + halfExtents.x,
+                        localCenter.y - halfExtents.y,
+                        localCenter.z + halfExtents.z},
+                       world),
+      Vector3Transform({localCenter.x + halfExtents.x,
+                        localCenter.y + halfExtents.y,
+                        localCenter.z + halfExtents.z},
+                       world),
+      Vector3Transform({localCenter.x - halfExtents.x,
+                        localCenter.y + halfExtents.y,
+                        localCenter.z + halfExtents.z},
+                       world),
+  };
+  constexpr int edges[12][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
+                                {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+  for (const auto &e : edges)
+    dd.Line(c[e[0]], c[e[1]], col);
+}
+
+void DrawWireRing(engine::DebugDraw &dd, const Matrix &world, Vector3 center,
+                  Vector3 axisA, Vector3 axisB, float r, Color col,
+                  int segs = 16) {
+  const float step = 2.0f * PI / static_cast<float>(segs);
+  Vector3 prev{};
+  for (int i = 0; i <= segs; ++i) {
+    const float a = step * static_cast<float>(i);
+    const Vector3 local =
+        Vector3Add(center, Vector3Add(Vector3Scale(axisA, std::cos(a) * r),
+                                      Vector3Scale(axisB, std::sin(a) * r)));
+    const Vector3 w = Vector3Transform(local, world);
+    if (i > 0)
+      dd.Line(prev, w, col);
+    prev = w;
+  }
+}
+
+void DrawOrientedWireSphere(engine::DebugDraw &dd, const Matrix &world,
+                            Vector3 center, float r, Color col) {
+  DrawWireRing(dd, world, center, {1, 0, 0}, {0, 0, 1}, r, col);
+  DrawWireRing(dd, world, center, {1, 0, 0}, {0, 1, 0}, r, col);
+  DrawWireRing(dd, world, center, {0, 0, 1}, {0, 1, 0}, r, col);
+}
+
+void DrawOrientedWireCapsule(engine::DebugDraw &dd, const Matrix &world,
+                             Vector3 center, float r, float totalHeight,
+                             Color col) {
+  const float halfCyl = std::max(0.0f, (totalHeight - 2.0f * r) * 0.5f);
+  const Vector3 topC{center.x, center.y + halfCyl, center.z};
+  const Vector3 botC{center.x, center.y - halfCyl, center.z};
+
+  DrawWireRing(dd, world, topC, {1, 0, 0}, {0, 0, 1}, r, col);
+  DrawWireRing(dd, world, botC, {1, 0, 0}, {0, 0, 1}, r, col);
+
+  const Vector3 offsets[4] = {{r, 0, 0}, {-r, 0, 0}, {0, 0, r}, {0, 0, -r}};
+  for (const auto &o : offsets) {
+    dd.Line(Vector3Transform(Vector3Add(botC, o), world),
+            Vector3Transform(Vector3Add(topC, o), world), col);
+  }
+
+  // Semicírculos das tampas (topo e base)
+  constexpr int kArcSegs = 8;
+  for (int plane = 0; plane < 2; ++plane) {
+    const Vector3 horiz = (plane == 0) ? Vector3{1, 0, 0} : Vector3{0, 0, 1};
+    Vector3 prevTop{}, prevBot{};
+    for (int i = 0; i <= kArcSegs; ++i) {
+      const float a = PI * static_cast<float>(i) / static_cast<float>(kArcSegs);
+      const float ch = std::cos(a) * r;
+      const float sv = std::sin(a) * r;
+      const Vector3 ptTop = Vector3Transform(
+          Vector3Add(topC, Vector3Add(Vector3Scale(horiz, ch), {0, sv, 0})),
+          world);
+      const Vector3 ptBot = Vector3Transform(
+          Vector3Add(botC, Vector3Add(Vector3Scale(horiz, ch), {0, -sv, 0})),
+          world);
+      if (i > 0) {
+        dd.Line(prevTop, ptTop, col);
+        dd.Line(prevBot, ptBot, col);
+      }
+      prevTop = ptTop;
+      prevBot = ptBot;
+    }
+  }
+}
+
+bool DrawLayerSelector(const char *label, int &layer,
+                       const engine::CollisionLayersConfig &cfg) {
+  layer = std::clamp(layer, 0, engine::kMaxCollisionLayers - 1);
+  char preview[96];
+  std::snprintf(preview, sizeof(preview), "%d: %s", layer,
+                cfg.NameOf(layer).c_str());
+  bool changed = false;
+  if (ImGui::BeginCombo(label, preview)) {
+    for (int i = 0; i < engine::kMaxCollisionLayers; ++i) {
+      char item[96];
+      std::snprintf(item, sizeof(item), "%d: %s", i, cfg.NameOf(i).c_str());
+      if (ImGui::Selectable(item, i == layer)) {
+        layer = i;
+        changed = true;
+      }
+    }
+    ImGui::EndCombo();
+  }
+  return changed;
+}
+
+bool DrawMaskSelector(const char *label, int &mask,
+                      const engine::CollisionLayersConfig &cfg) {
+  const uint32_t umask = static_cast<uint32_t>(mask);
+  char preview[64];
+  if (umask == 0xFFFFFFFFu)
+    std::snprintf(preview, sizeof(preview), "Todas (0xFFFFFFFF)");
+  else if (umask == 0u)
+    std::snprintf(preview, sizeof(preview), "Nenhuma (0x0)");
+  else
+    std::snprintf(preview, sizeof(preview), "0x%08X", umask);
+
+  bool changed = false;
+  if (ImGui::BeginCombo(label, preview)) {
+    if (ImGui::SmallButton("Todas")) {
+      mask = -1;
+      changed = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Nenhuma")) {
+      mask = 0;
+      changed = true;
+    }
+    ImGui::Separator();
+    for (int i = 0; i < engine::kMaxCollisionLayers; ++i) {
+      const uint32_t bit = engine::CollisionLayerBit(i);
+      bool on = (static_cast<uint32_t>(mask) & bit) != 0u;
+      char item[96];
+      std::snprintf(item, sizeof(item), "%02d: %s", i, cfg.NameOf(i).c_str());
+      if (ImGui::Checkbox(item, &on)) {
+        if (on)
+          mask = static_cast<int>(static_cast<uint32_t>(mask) | bit);
+        else
+          mask = static_cast<int>(static_cast<uint32_t>(mask) & ~bit);
+        changed = true;
+      }
+    }
+    ImGui::EndCombo();
+  }
+  return changed;
+}
+
+} // namespace
+
+void EditorApp::DrawRigidBodyInspector(engine::RigidBody &rb) {
+  static const char *kBodyTypes[] = {"Static", "Kinematic", "Dynamic"};
+  rb.bodyType = std::clamp(rb.bodyType, 0, 2);
+  if (ImGui::Combo("bodyType", &rb.bodyType, kBodyTypes, 3))
+    AfterWidget(true);
+  if (ImGui::DragFloat("mass", &rb.mass, 0.05f, 0.01f, 10000.0f))
+    AfterWidget(true);
+  if (ImGui::DragFloat("gravityScale", &rb.gravityScale, 0.05f, -5.0f, 5.0f))
+    AfterWidget(true);
+  if (ImGui::DragFloat("linearDamping", &rb.linearDamping, 0.01f, 0.0f, 10.0f))
+    AfterWidget(true);
+  if (ImGui::DragFloat("angularDamping", &rb.angularDamping, 0.01f, 0.0f,
+                       10.0f))
+    AfterWidget(true);
+  ImGui::TextDisabled("Travar Rotação:");
+  if (ImGui::Checkbox("X##lockrx", &rb.lockRotX))
+    AfterWidget(true);
+  ImGui::SameLine();
+  if (ImGui::Checkbox("Y##lockry", &rb.lockRotY))
+    AfterWidget(true);
+  ImGui::SameLine();
+  if (ImGui::Checkbox("Z##lockrz", &rb.lockRotZ))
+    AfterWidget(true);
+}
+
+void EditorApp::DrawColliderInspector(engine::Collider &col) {
+  static const char *kShapes[] = {"Box", "Sphere", "Capsule", "Mesh"};
+  static const char *kRoles[] = {"Solid (Verde)", "Hitbox (Vermelho)",
+                                 "Hurtbox (Azul)"};
+
+  col.shape = std::clamp(col.shape, 0, 3);
+  if (ImGui::Combo("shape", &col.shape, kShapes, 4))
+    AfterWidget(true);
+
+  if (col.shape == static_cast<int>(engine::ColliderShape::Box)) {
+    if (ImGui::DragFloat3("size", &col.size.x, 0.02f, 0.02f, 100.0f))
+      AfterWidget(true);
+  } else if (col.shape == static_cast<int>(engine::ColliderShape::Sphere)) {
+    if (ImGui::DragFloat("radius", &col.radius, 0.02f, 0.01f, 100.0f))
+      AfterWidget(true);
+  } else if (col.shape == static_cast<int>(engine::ColliderShape::Capsule)) {
+    if (ImGui::DragFloat("radius", &col.radius, 0.02f, 0.01f, 100.0f))
+      AfterWidget(true);
+    if (ImGui::DragFloat("height", &col.height, 0.02f, 0.05f, 100.0f))
+      AfterWidget(true);
+  } else {
+    ImGui::TextDisabled("Usa os triângulos do MeshRenderer/SkinnedMeshRenderer");
+  }
+
+  if (ImGui::DragFloat3("offset", &col.offset.x, 0.02f))
+    AfterWidget(true);
+  if (ImGui::Checkbox("isTrigger (Sensor)", &col.isTrigger))
+    AfterWidget(true);
+
+  col.role = std::clamp(col.role, 0, 2);
+  if (ImGui::Combo("role", &col.role, kRoles, 3))
+    AfterWidget(true);
+
+  if (ctx_) {
+    const auto &layers = ctx_->physics.Layers();
+    if (DrawLayerSelector("layer", col.layer, layers))
+      AfterWidget(true);
+    if (DrawMaskSelector("mask", col.mask, layers))
+      AfterWidget(true);
+  }
+}
+
+void EditorApp::DrawCharacterControllerInspector(
+    engine::CharacterController &cc) {
+  if (ImGui::DragFloat("radius", &cc.radius, 0.02f, 0.05f, 10.0f))
+    AfterWidget(true);
+  if (ImGui::DragFloat("height", &cc.height, 0.02f, 0.2f, 20.0f))
+    AfterWidget(true);
+  if (ImGui::DragFloat("stepHeight", &cc.stepHeight, 0.02f, 0.0f, 2.0f))
+    AfterWidget(true);
+  if (ImGui::DragFloat("maxSlopeDeg", &cc.maxSlopeDeg, 0.5f, 0.0f, 89.0f))
+    AfterWidget(true);
+  if (ImGui::DragFloat("gravity", &cc.gravity, 0.2f, -100.0f, 100.0f))
+    AfterWidget(true);
+  if (ctx_) {
+    const auto &layers = ctx_->physics.Layers();
+    if (DrawLayerSelector("layer##cc", cc.layer, layers))
+      AfterWidget(true);
+    if (DrawMaskSelector("mask##cc", cc.mask, layers))
+      AfterWidget(true);
+  }
+  ImGui::Text("Grounded: %s", cc.grounded ? "Sim" : "Não");
+}
+
+void EditorApp::DrawPhysicsDebugShapes(engine::DebugDraw &dd) {
+  constexpr Color kColSolid{80, 230, 110, 255};
+  constexpr Color kColHitbox{245, 75, 75, 255};
+  constexpr Color kColHurtbox{75, 155, 255, 255};
+  constexpr Color kColChar{70, 230, 235, 255};
+
+  scene_.ForEach<engine::Collider>([&](Entity e, const engine::Collider &col) {
+    const Matrix world = ResolveEntityWorldMatrix(e);
+    Color color = kColSolid;
+    const auto role = static_cast<engine::ColliderRole>(col.role);
+    if (role == engine::ColliderRole::Hitbox)
+      color = kColHitbox;
+    else if (role == engine::ColliderRole::Hurtbox)
+      color = kColHurtbox;
+
+    const auto shape = static_cast<engine::ColliderShape>(col.shape);
+    if (shape == engine::ColliderShape::Sphere) {
+      DrawOrientedWireSphere(dd, world, col.offset, std::max(0.01f, col.radius),
+                             color);
+    } else if (shape == engine::ColliderShape::Capsule) {
+      DrawOrientedWireCapsule(dd, world, col.offset, std::max(0.01f, col.radius),
+                              std::max(0.05f, col.height), color);
+    } else if (shape == engine::ColliderShape::Mesh) {
+      bool drewAny = false;
+      auto drawMeshSubtree = [&](auto &&self, Entity cur,
+                                 const Matrix &curWorld) -> void {
+        if (cur != e && scene_.Get<engine::Collider>(cur) != nullptr)
+          return;
+        const ModelInfo *mi = GetModelInfo(EntityRenderModelGuid(cur));
+        const Model *m = (mi && mi->valid && ctx_)
+                             ? ctx_->assets.GetModel(mi->handle)
+                             : nullptr;
+        if (m && mi->triangleCount > 0 && mi->triangleCount <= 512) {
+          for (int sm = 0; sm < m->meshCount; ++sm) {
+            const Mesh &mesh = m->meshes[sm];
+            if (!mesh.vertices || mesh.triangleCount <= 0)
+              continue;
+            for (int t = 0; t < mesh.triangleCount; ++t) {
+              const int i0 =
+                  mesh.indices ? mesh.indices[t * 3 + 0] : (t * 3 + 0);
+              const int i1 =
+                  mesh.indices ? mesh.indices[t * 3 + 1] : (t * 3 + 1);
+              const int i2 =
+                  mesh.indices ? mesh.indices[t * 3 + 2] : (t * 3 + 2);
+              if (i0 >= mesh.vertexCount || i1 >= mesh.vertexCount ||
+                  i2 >= mesh.vertexCount)
+                continue;
+              const Vector3 p0 = Vector3Transform(
+                  Vector3Add({mesh.vertices[i0 * 3], mesh.vertices[i0 * 3 + 1],
+                              mesh.vertices[i0 * 3 + 2]},
+                             col.offset),
+                  curWorld);
+              const Vector3 p1 = Vector3Transform(
+                  Vector3Add({mesh.vertices[i1 * 3], mesh.vertices[i1 * 3 + 1],
+                              mesh.vertices[i1 * 3 + 2]},
+                             col.offset),
+                  curWorld);
+              const Vector3 p2 = Vector3Transform(
+                  Vector3Add({mesh.vertices[i2 * 3], mesh.vertices[i2 * 3 + 1],
+                              mesh.vertices[i2 * 3 + 2]},
+                             col.offset),
+                  curWorld);
+              dd.Line(p0, p1, color);
+              dd.Line(p1, p2, color);
+              dd.Line(p2, p0, color);
+            }
+          }
+          drewAny = true;
+        } else if (mi && mi->valid) {
+          const Vector3 center = Vector3Add(
+              Vector3Scale(Vector3Add(mi->bounds.min, mi->bounds.max), 0.5f),
+              col.offset);
+          const Vector3 half = Vector3Scale(
+              Vector3Subtract(mi->bounds.max, mi->bounds.min), 0.5f);
+          DrawOrientedWireBox(
+              dd, curWorld, center,
+              Vector3{std::max(0.01f, half.x), std::max(0.01f, half.y),
+                      std::max(0.01f, half.z)},
+              color);
+          drewAny = true;
+        }
+        scene_.ForEachChild(cur, [&](Entity child) {
+          self(self, child, ResolveEntityWorldMatrix(child));
+        });
+      };
+
+      drawMeshSubtree(drawMeshSubtree, e, world);
+      if (!drewAny) {
+        DrawOrientedWireBox(
+            dd, world, col.offset,
+            Vector3{std::max(0.01f, col.size.x * 0.5f),
+                    std::max(0.01f, col.size.y * 0.5f),
+                    std::max(0.01f, col.size.z * 0.5f)},
+            color);
+      }
+    } else {
+      DrawOrientedWireBox(
+          dd, world, col.offset,
+          Vector3{std::max(0.01f, col.size.x * 0.5f),
+                  std::max(0.01f, col.size.y * 0.5f),
+                  std::max(0.01f, col.size.z * 0.5f)},
+          color);
+    }
+  });
+
+  scene_.ForEach<engine::CharacterController>(
+      [&](Entity e, const engine::CharacterController &cc) {
+        const Matrix world = ResolveEntityWorldMatrix(e);
+        const float r = std::max(0.05f, cc.radius);
+        const float h = std::max(2.0f * r + 0.04f, cc.height);
+        DrawOrientedWireCapsule(dd, world, Vector3{0.0f, h * 0.5f, 0.0f}, r, h,
+                                kColChar);
+      });
+
+  // Gizmos wireframe de Câmeras (amarelo) e Luzes (cor da luz)
+  constexpr Color kColCam{245, 220, 80, 255};
+  scene_.ForEach<engine::CameraComponent>(
+      [&](Entity e, const engine::CameraComponent &cam) {
+        const Matrix w = ResolveEntityWorldMatrix(e);
+        const Vector3 tip = Vector3Transform({0, 0, 0}, w);
+        const float d = 0.7f;
+        const float h = d * std::tan(std::clamp(cam.fovy, 15.0f, 130.0f) *
+                                     0.5f * DEG2RAD);
+        const float hw = h * 1.4f;
+        const Vector3 c0 = Vector3Transform({-hw, -h, d}, w);
+        const Vector3 c1 = Vector3Transform({hw, -h, d}, w);
+        const Vector3 c2 = Vector3Transform({hw, h, d}, w);
+        const Vector3 c3 = Vector3Transform({-hw, h, d}, w);
+        dd.Line(tip, c0, kColCam);
+        dd.Line(tip, c1, kColCam);
+        dd.Line(tip, c2, kColCam);
+        dd.Line(tip, c3, kColCam);
+        dd.Line(c0, c1, kColCam);
+        dd.Line(c1, c2, kColCam);
+        dd.Line(c2, c3, kColCam);
+        dd.Line(c3, c0, kColCam);
+      });
+
+  scene_.ForEach<engine::LightComponent>(
+      [&](Entity e, const engine::LightComponent &lc) {
+        if (!lc.enabled)
+          return;
+        const Matrix w = ResolveEntityWorldMatrix(e);
+        const Color c = lc.color;
+        if (static_cast<engine::LightType>(lc.type) ==
+            engine::LightType::Point) {
+          DrawOrientedWireSphere(dd, w, {0, 0, 0}, 0.25f, c);
+          DrawWireRing(dd, w, {0, 0, 0}, {1, 0, 0}, {0, 0, 1},
+                       std::min(lc.range, 25.0f),
+                       Color{c.r, c.g, c.b, 120}, 20);
+        } else {
+          const Vector3 o = Vector3Transform({0, 0, 0}, w);
+          const Vector3 tip = Vector3Transform({0, 0, 1.4f}, w);
+          DrawOrientedWireSphere(dd, w, {0, 0, 0}, 0.2f, c);
+          dd.Line(o, tip, c);
+        }
+      });
+}
+
+void EditorApp::DrawLightInspector(engine::LightComponent &light) {
+  static const char *kLightTypes[] = {"Directional", "Point"};
+  light.type = std::clamp(light.type, 0, 1);
+  if (ImGui::Combo("type", &light.type, kLightTypes, 2))
+    AfterWidget(true);
+  float col[4] = {light.color.r / 255.0f, light.color.g / 255.0f,
+                  light.color.b / 255.0f, light.color.a / 255.0f};
+  if (ImGui::ColorEdit3("color", col)) {
+    light.color.r = static_cast<unsigned char>(std::clamp(col[0], 0.0f, 1.0f) * 255.0f);
+    light.color.g = static_cast<unsigned char>(std::clamp(col[1], 0.0f, 1.0f) * 255.0f);
+    light.color.b = static_cast<unsigned char>(std::clamp(col[2], 0.0f, 1.0f) * 255.0f);
+    AfterWidget(true);
+  }
+  if (ImGui::DragFloat("intensity", &light.intensity, 0.05f, 0.0f, 10.0f))
+    AfterWidget(true);
+  if (light.type == static_cast<int>(engine::LightType::Point)) {
+    if (ImGui::DragFloat("range", &light.range, 0.2f, 0.5f, 200.0f))
+      AfterWidget(true);
+  }
+  if (ImGui::Checkbox("enabled##light", &light.enabled))
+    AfterWidget(true);
+}
+
+void EditorApp::DrawBehaviorInspector(engine::BehaviorComponent &bc) {
+  const auto &names = behaviorRegistry_.Names();
+  const char *preview =
+      bc.behaviorName.empty() ? "(nenhum)" : bc.behaviorName.c_str();
+  if (ImGui::BeginCombo("behaviorName", preview)) {
+    if (ImGui::Selectable("(nenhum)", bc.behaviorName.empty())) {
+      bc.behaviorName.clear();
+      AfterWidget(true);
+    }
+    for (const auto &n : names) {
+      if (ImGui::Selectable(n.c_str(), bc.behaviorName == n)) {
+        bc.behaviorName = n;
+        AfterWidget(true);
+      }
+    }
+    ImGui::EndCombo();
+  }
+  char buf[128]{};
+  std::snprintf(buf, sizeof(buf), "%s", bc.behaviorName.c_str());
+  if (ImGui::InputText("nome manual##beh", buf, sizeof(buf))) {
+    bc.behaviorName = buf;
+    AfterWidget(true);
+  }
+  if (ImGui::Checkbox("enabled##beh", &bc.enabled))
+    AfterWidget(true);
 }
 
 } // namespace editor

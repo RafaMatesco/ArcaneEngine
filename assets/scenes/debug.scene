@@ -6,11 +6,27 @@
           "animationSet": "3a04bb765a25286f",
           "currentClip": "Idle_Loop",
           "loop": true,
-          "playing": true,
+          "playing": false,
           "speed": 2.0,
-          "timeSec": 0.48766231536865234
+          "timeSec": 0.0
+        },
+        "CharacterController": {
+          "desiredVelocity": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "gravity": -19.6200008392334,
+          "grounded": false,
+          "height": 1.75,
+          "layer": 2,
+          "mask": -1,
+          "maxSlopeDeg": 45.0,
+          "radius": 0.3499999940395355,
+          "stepHeight": 0.3499999940395355
         },
         "SkinnedMeshRenderer": {
+          "autoMaskCovered": true,
           "hiddenMeshMask": 0,
           "model": "fe96ef22841aae90",
           "skeletonSource": 0,
@@ -25,9 +41,9 @@
         },
         "Transform": {
           "position": [
-            0.0,
-            0.0,
-            -0.025625884532928467
+            6.387554168701172,
+            2.114250421524048,
+            -0.1150747537612915
           ],
           "rotationDeg": [
             0.0,
@@ -46,10 +62,11 @@
     {
       "components": {
         "SkinnedMeshRenderer": {
+          "autoMaskCovered": true,
           "hiddenMeshMask": 0,
-          "model": "acc1d96b3fde6cf8",
+          "model": "664ea3a0fdd9e6dc",
           "skeletonSource": 0,
-          "surfaceOffset": 0.03999999910593033,
+          "surfaceOffset": 0.0,
           "tint": [
             255,
             255,
@@ -130,6 +147,80 @@
       },
       "name": "Faca",
       "parent": 0
+    },
+    {
+      "components": {
+        "Collider": {
+          "height": 1.7999999523162842,
+          "isTrigger": false,
+          "layer": 1,
+          "mask": -1,
+          "offset": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.5,
+          "role": 0,
+          "shape": 3,
+          "size": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "Transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.09885913133621216
+          ],
+          "rotationDeg": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            0.0,
+            1.0
+          ]
+        }
+      },
+      "name": "Chao"
+    },
+    {
+      "components": {
+        "MeshRenderer": {
+          "model": "3736a43179ef07d0",
+          "tint": [
+            255,
+            255,
+            255,
+            255
+          ],
+          "visible": true
+        },
+        "Transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotationDeg": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "Filho",
+      "parent": 3
     }
   ],
   "version": 1

@@ -128,6 +128,7 @@ bool EditorApp::OnInit(engine::EngineContext &ctx) {
   fs::create_directories(assetsRoot_, ec);
 
   engine::RegisterBuiltinComponents(types_);
+  ctx.physics.Layers().Load(projectDir_ / ".arcane" / "physics_layers.json");
 
   rlImGuiSetup(true);
   ImGuiIO &io = ImGui::GetIO();
@@ -155,8 +156,17 @@ bool EditorApp::OnInit(engine::EngineContext &ctx) {
   return true;
 }
 
-void EditorApp::FixedUpdate(engine::EngineContext &, float) {
+void EditorApp::FixedUpdate(engine::EngineContext &ctx, float fixedDt) {
   if (mode_ == EditorMode::Playing) {
+    behaviors_.Sync(scene_, behaviorRegistry_, &ctx);
+    behaviors_.FixedUpdate(scene_, &ctx, fixedDt);
+    ctx.physics.SyncAndStep(
+        scene_, fixedDt, ctx.events,
+        [this](Entity e) { return ResolveEntityWorldMatrix(e); },
+        [this, &ctx](AssetGuid guid) -> const Model * {
+          const ModelInfo *mi = GetModelInfo(guid);
+          return (mi && mi->valid) ? ctx.assets.GetModel(mi->handle) : nullptr;
+        });
     ++playFixedTicks_;
     viewportDirty_ = true;
   }
@@ -170,6 +180,20 @@ void EditorApp::Update(engine::EngineContext &ctx, float dt) {
     PollAssetWatcher();
     AutosaveIfNeeded(false);
   } else if (!ctx.time.paused) {
+    behaviors_.Sync(scene_, behaviorRegistry_, &ctx);
+    behaviors_.Update(scene_, &ctx, dt);
+    ctx.audio.SyncSceneAudio(
+        scene_,
+        [this](Entity e) {
+          const Matrix w = ResolveEntityWorldMatrix(e);
+          return Vector3{w.m12, w.m13, w.m14};
+        },
+        [this](AssetGuid guid) -> std::string {
+          const auto *entry = db_.Find(guid);
+          return entry ? (assetsRoot_ / entry->relPath).string()
+                       : std::string();
+        },
+        camera_.position);
     viewportDirty_ = true;
   }
   if (modelsDirty_)
@@ -262,6 +286,9 @@ void EditorApp::StartPlay() {
   dirtyBeforePlay_ = sceneDirty_;
   playFixedTicks_ = 0;
   mode_ = EditorMode::Playing;
+  behaviors_.Clear(scene_);
+  ctx_->audio.StopSceneAudio();
+  ctx_->physics.ClearWorld();
   ctx_->time.paused = false;
   viewportDirty_ = true;
   SetStatus("Modo Play ativo (edita cópia temporária)");
@@ -271,6 +298,9 @@ void EditorApp::StopPlay() {
   if (mode_ != EditorMode::Playing)
     return;
   mode_ = EditorMode::Editing;
+  behaviors_.Clear(scene_);
+  ctx_->audio.StopSceneAudio();
+  ctx_->physics.ClearWorld();
   ctx_->time.paused = false;
   gizmo_.Cancel();
   RestoreState(playSnapshot_, dirtyBeforePlay_);
@@ -536,11 +566,52 @@ void EditorApp::DeleteSelected() {
   CommitEdit();
 }
 
+std::string EditorApp::MakeNextDuplicateName(const std::string &srcName) const {
+  std::string stem = srcName;
+  // Remove sufixos repetidos " (cópia)" caso existam em cenas antigas
+  const std::string kCopySuffix = " (cópia)";
+  while (stem.size() >= kCopySuffix.size() &&
+         stem.compare(stem.size() - kCopySuffix.size(), kCopySuffix.size(),
+                      kCopySuffix) == 0) {
+    stem.erase(stem.size() - kCopySuffix.size());
+  }
+  // Remove sufixo numérico no final (ex: "Tile 2" -> "Tile", "Tile_3" -> "Tile")
+  while (!stem.empty() && std::isspace(static_cast<unsigned char>(stem.back())))
+    stem.pop_back();
+  size_t endDigits = stem.size();
+  while (endDigits > 0 &&
+         std::isdigit(static_cast<unsigned char>(stem[endDigits - 1]))) {
+    --endDigits;
+  }
+  if (endDigits < stem.size() && endDigits > 0 &&
+      (stem[endDigits - 1] == ' ' || stem[endDigits - 1] == '_')) {
+    stem.erase(endDigits - 1);
+  }
+  if (stem.empty())
+    stem = "Entidade";
+
+  auto nameExists = [&](const std::string &cand) -> bool {
+    bool found = false;
+    scene_.ForEachEntity([&](Entity e) {
+      if (!found && scene_.Name(e) == cand)
+        found = true;
+    });
+    return found;
+  };
+
+  for (int n = 2; n < 10000; ++n) {
+    const std::string cand = stem + " " + std::to_string(n);
+    if (!nameExists(cand))
+      return cand;
+  }
+  return stem + " 2";
+}
+
 void EditorApp::DuplicateSelected() {
   if (!selected_.IsValid() || !scene_.IsAlive(selected_))
     return;
   const Entity src = selected_;
-  Entity copy = scene_.Create(scene_.Name(src) + " (cópia)");
+  Entity copy = scene_.Create(MakeNextDuplicateName(scene_.Name(src)));
   const Entity parent = scene_.Parent(src);
   if (parent.IsValid())
     scene_.SetParent(copy, parent);
@@ -583,7 +654,12 @@ void EditorApp::DuplicateSelected() {
     }
   }
   if (Transform3D *t = scene_.Get<Transform3D>(copy)) {
-    t->position.x += 0.5f;
+    if (HasParentMeshCollider(copy)) {
+      t->position.x += 0.1f;
+      ApplyMagneticSnapToChild(copy, true);
+    } else {
+      t->position.x += 0.5f;
+    }
   }
   selected_ = copy;
   CommitEdit();
@@ -1202,7 +1278,27 @@ bool EditorApp::DeleteAssetFolder(const std::string &folderRel) {
   return true;
 }
 
+void EditorApp::ClearAllOcclusionMasks() {
+  for (auto &[_, entry] : occlusionMasks_) {
+    engine::RenderingServer::UnloadOcclusionMaskGPU(entry.mask);
+  }
+  occlusionMasks_.clear();
+}
+
+void EditorApp::ClearOcclusionMasksForGuid(AssetGuid guid) {
+  for (auto it = occlusionMasks_.begin(); it != occlusionMasks_.end();) {
+    const auto &refs = it->second.referencedGuids;
+    if (std::find(refs.begin(), refs.end(), guid.value) != refs.end()) {
+      engine::RenderingServer::UnloadOcclusionMaskGPU(it->second.mask);
+      it = occlusionMasks_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 void EditorApp::ReleaseAllModels() {
+  ClearAllOcclusionMasks();
   for (auto &[_, rc] : remappedClips_) {
     if (rc.valid)
       engine::RenderingServer::UnloadRemappedAnimation(rc.anim);
@@ -1229,7 +1325,8 @@ void EditorApp::ReloadModelByRelPath(const std::string &relPath) {
   if (!guid.IsValid())
     return;
 
-  // Limpa caches de animação ligados a este asset
+  // Limpa caches de animação e máscaras de oclusão ligados a este asset
+  ClearOcclusionMasksForGuid(guid);
   auto ait = animSets_.find(guid.value);
   if (ait != animSets_.end()) {
     if (ait->second.anims && ait->second.count > 0)
@@ -1485,6 +1582,72 @@ int EditorApp::ComputeAnimFrame(const Animator &anim,
   return std::clamp(static_cast<int>(std::floor(raw)), 0, clip.frameCount - 1);
 }
 
+const engine::ModelOcclusionMask *
+EditorApp::GetOrBuildOcclusionMask(Entity baseEntity, AssetGuid baseModelGuid,
+                                   const Model &baseModel) {
+  constexpr size_t kMaxOccluders = 16;
+  engine::OccluderInput inputs[kMaxOccluders];
+  uint64_t occGuids[kMaxOccluders];
+  uint32_t occMasks[kMaxOccluders];
+  size_t occCount = 0;
+
+  scene_.ForEach<SkinnedMeshRenderer>(
+      [&](Entity other, const SkinnedMeshRenderer &otherSmr) {
+        if (occCount >= kMaxOccluders)
+          return;
+        if (other == baseEntity || !otherSmr.visible ||
+            !otherSmr.model.IsValid()) {
+          return;
+        }
+        if (!(otherSmr.skeletonSource == baseEntity))
+          return;
+        const ModelInfo *omi = GetModelInfo(otherSmr.model);
+        if (!omi || !omi->valid)
+          return;
+        const Model *om = ctx_->assets.GetModel(omi->handle);
+        if (!om)
+          return;
+        inputs[occCount] = engine::OccluderInput{
+            om, static_cast<uint32_t>(otherSmr.hiddenMeshMask)};
+        occGuids[occCount] = otherSmr.model.value;
+        occMasks[occCount] = static_cast<uint32_t>(otherSmr.hiddenMeshMask);
+        ++occCount;
+      });
+
+  if (occCount == 0)
+    return nullptr;
+
+  // Chave FNV-1a estável baseada no modelo base e na lista de roupas visíveis
+  // (zero alocação no cache hit).
+  uint64_t key = 14695981039346656037ull;
+  auto mix64 = [&key](uint64_t v) {
+    key ^= v;
+    key *= 1099511628211ull;
+  };
+  mix64(baseModelGuid.value);
+  mix64(static_cast<uint64_t>(occCount));
+  for (size_t i = 0; i < occCount; ++i) {
+    mix64(occGuids[i]);
+    mix64(occMasks[i]);
+  }
+
+  auto it = occlusionMasks_.find(key);
+  if (it != occlusionMasks_.end()) {
+    return it->second.mask.IsActive() ? &it->second.mask : nullptr;
+  }
+
+  OcclusionMaskCacheEntry entry;
+  entry.mask = engine::RenderingServer::BuildOcclusionMaskGPU(
+      baseModel, inputs, occCount);
+  entry.referencedGuids.reserve(occCount + 1);
+  entry.referencedGuids.push_back(baseModelGuid.value);
+  for (size_t i = 0; i < occCount; ++i) {
+    entry.referencedGuids.push_back(occGuids[i]);
+  }
+  auto [insIt, _] = occlusionMasks_.emplace(key, std::move(entry));
+  return insIt->second.mask.IsActive() ? &insIt->second.mask : nullptr;
+}
+
 void EditorApp::UpdateAnimators(float dt) {
   bool anyAdvanced = false;
   scene_.ForEach<Animator>([&](Entity e, Animator &anim) {
@@ -1619,6 +1782,248 @@ AssetGuid EditorApp::EntityRenderModelGuid(Entity e) const {
   return AssetGuid{};
 }
 
+bool EditorApp::HasParentMeshCollider(Entity e) const {
+  if (!e.IsValid() || !scene_.IsAlive(e))
+    return false;
+  const Entity parent = scene_.Parent(e);
+  if (!parent.IsValid() || !scene_.IsAlive(parent))
+    return false;
+  const engine::Collider *col = scene_.Get<engine::Collider>(parent);
+  return col && col->shape == static_cast<int>(engine::ColliderShape::Mesh);
+}
+
+bool EditorApp::IsMeshColliderAnchorChild(Entity e) const {
+  if (!HasParentMeshCollider(e))
+    return false;
+  const Entity parent = scene_.Parent(e);
+  Entity firstMeshChild{};
+  scene_.ForEachChild(parent, [&](Entity c) {
+    if (!firstMeshChild.IsValid() && EntityRenderModelGuid(c).IsValid())
+      firstMeshChild = c;
+  });
+  return firstMeshChild == e;
+}
+
+bool EditorApp::ApplyMagneticSnapToChild(Entity e, bool forceSnap) {
+  if (!HasParentMeshCollider(e))
+    return false;
+  // A peça âncora (primeiro filho com mesh) move livremente e arrasta as demais
+  if (!forceSnap && IsMeshColliderAnchorChild(e))
+    return false;
+
+  Transform3D *t = scene_.Get<Transform3D>(e);
+  const ModelInfo *mi = GetModelInfo(EntityRenderModelGuid(e));
+  if (!t || !mi || !mi->valid)
+    return false;
+
+  // Calcula AABB local rotacionado/escalado (sem translação) de um filho
+  auto computeRelBounds = [](const Transform3D &tr, const BoundingBox &bb,
+                             Vector3 &outMin, Vector3 &outMax) {
+    const Matrix sr = MatrixMultiply(
+        MatrixScale(tr.scale.x, tr.scale.y, tr.scale.z),
+        QuaternionToMatrix(QuaternionFromEuler(tr.rotationDeg.x * DEG2RAD,
+                                               tr.rotationDeg.y * DEG2RAD,
+                                               tr.rotationDeg.z * DEG2RAD)));
+    outMin = {1e9f, 1e9f, 1e9f};
+    outMax = {-1e9f, -1e9f, -1e9f};
+    const float xs[2] = {bb.min.x, bb.max.x};
+    const float ys[2] = {bb.min.y, bb.max.y};
+    const float zs[2] = {bb.min.z, bb.max.z};
+    for (float x : xs) {
+      for (float y : ys) {
+        for (float z : zs) {
+          const Vector3 p = Vector3Transform({x, y, z}, sr);
+          outMin.x = std::min(outMin.x, p.x);
+          outMin.y = std::min(outMin.y, p.y);
+          outMin.z = std::min(outMin.z, p.z);
+          outMax.x = std::max(outMax.x, p.x);
+          outMax.y = std::max(outMax.y, p.y);
+          outMax.z = std::max(outMax.z, p.z);
+        }
+      }
+    }
+  };
+
+  Vector3 eMin{}, eMax{};
+  computeRelBounds(*t, mi->bounds, eMin, eMax);
+  const float eWidth = std::max(0.05f, eMax.x - eMin.x);
+  const float eHeight = std::max(0.05f, eMax.y - eMin.y);
+  const float eDepth = std::max(0.05f, eMax.z - eMin.z);
+
+  struct SiblingBox {
+    Vector3 pos;
+    Vector3 wMin;
+    Vector3 wMax;
+  };
+  std::vector<SiblingBox> siblings;
+  const Entity parent = scene_.Parent(e);
+  scene_.ForEachChild(parent, [&](Entity sib) {
+    if (sib == e)
+      return;
+    const Transform3D *st = scene_.Get<Transform3D>(sib);
+    const ModelInfo *smi = GetModelInfo(EntityRenderModelGuid(sib));
+    if (!st || !smi || !smi->valid)
+      return;
+    Vector3 sMin{}, sMax{};
+    computeRelBounds(*st, smi->bounds, sMin, sMax);
+    siblings.push_back(SiblingBox{st->position, Vector3Add(st->position, sMin),
+                                  Vector3Add(st->position, sMax)});
+  });
+
+  if (siblings.empty())
+    return false;
+
+  // Verifica se uma posição candidata sobrepõe significativamente algum irmão
+  auto overlapsAny = [&](Vector3 candPos) -> bool {
+    const Vector3 cMin = Vector3Add(candPos, eMin);
+    const Vector3 cMax = Vector3Add(candPos, eMax);
+    constexpr float kEps = 0.02f;
+    for (const auto &sb : siblings) {
+      const bool ox = (cMin.x < sb.wMax.x - kEps) && (cMax.x > sb.wMin.x + kEps);
+      const bool oy = (cMin.y < sb.wMax.y - kEps) && (cMax.y > sb.wMin.y + kEps);
+      const bool oz = (cMin.z < sb.wMax.z - kEps) && (cMax.z > sb.wMin.z + kEps);
+      if (ox && oy && oz)
+        return true;
+    }
+    return false;
+  };
+
+  // Raio magnético real: se o usuário afastar a peça além do raio, ela solta
+  // e se move livremente para qualquer lugar!
+  const float snapRadius =
+      std::clamp(std::max(eWidth, eDepth) * 0.35f, 0.25f, 0.85f);
+  const float maxDistSq =
+      forceSnap ? std::numeric_limits<float>::max() : (snapRadius * snapRadius);
+
+  Vector3 bestPos = t->position;
+  float bestDistSq = maxDistSq;
+  bool found = false;
+
+  for (const auto &sb : siblings) {
+    const Vector3 cands[6] = {
+        {sb.wMax.x - eMin.x, sb.pos.y, sb.pos.z}, // +X colado
+        {sb.wMin.x - eMax.x, sb.pos.y, sb.pos.z}, // -X colado
+        {sb.pos.x, sb.pos.y, sb.wMax.z - eMin.z}, // +Z colado
+        {sb.pos.x, sb.pos.y, sb.wMin.z - eMax.z}, // -Z colado
+        {sb.pos.x, sb.wMax.y - eMin.y, sb.pos.z}, // +Y colado (empilhado)
+        {sb.pos.x, sb.wMin.y - eMax.y, sb.pos.z}, // -Y colado
+    };
+    const int count = forceSnap ? 4 : 6;
+    for (int i = 0; i < count; ++i) {
+      if (i >= 4 && std::fabs(t->position.y - sb.pos.y) < eHeight * 0.5f)
+        continue;
+      if (overlapsAny(cands[i]))
+        continue;
+      const float d2 = Vector3DistanceSqr(t->position, cands[i]);
+      if (d2 <= bestDistSq) {
+        bestDistSq = d2;
+        bestPos = cands[i];
+        found = true;
+      }
+    }
+  }
+
+  if (found) {
+    t->position = bestPos;
+    return true;
+  }
+  return false;
+}
+
+void EditorApp::MoveConnectedMagneticSiblings(Entity anchor,
+                                              Vector3 anchorPrevPos,
+                                              Vector3 delta) {
+  if (!IsMeshColliderAnchorChild(anchor) || Vector3LengthSqr(delta) < 1e-10f)
+    return;
+
+  const Entity parent = scene_.Parent(anchor);
+  struct Node {
+    Entity e;
+    Vector3 wMin;
+    Vector3 wMax;
+  };
+  std::vector<Node> nodes;
+
+  auto buildBox = [](const Transform3D &tr, Vector3 overridePos,
+                     const BoundingBox &bb, Vector3 &outMin, Vector3 &outMax) {
+    const Matrix sr = MatrixMultiply(
+        MatrixScale(tr.scale.x, tr.scale.y, tr.scale.z),
+        QuaternionToMatrix(QuaternionFromEuler(tr.rotationDeg.x * DEG2RAD,
+                                               tr.rotationDeg.y * DEG2RAD,
+                                               tr.rotationDeg.z * DEG2RAD)));
+    outMin = {1e9f, 1e9f, 1e9f};
+    outMax = {-1e9f, -1e9f, -1e9f};
+    const float xs[2] = {bb.min.x, bb.max.x};
+    const float ys[2] = {bb.min.y, bb.max.y};
+    const float zs[2] = {bb.min.z, bb.max.z};
+    for (float x : xs) {
+      for (float y : ys) {
+        for (float z : zs) {
+          const Vector3 p = Vector3Add(overridePos, Vector3Transform({x, y, z}, sr));
+          outMin.x = std::min(outMin.x, p.x);
+          outMin.y = std::min(outMin.y, p.y);
+          outMin.z = std::min(outMin.z, p.z);
+          outMax.x = std::max(outMax.x, p.x);
+          outMax.y = std::max(outMax.y, p.y);
+          outMax.z = std::max(outMax.z, p.z);
+        }
+      }
+    }
+  };
+
+  size_t anchorIdx = 0;
+  scene_.ForEachChild(parent, [&](Entity c) {
+    const Transform3D *ct = scene_.Get<Transform3D>(c);
+    const ModelInfo *cmi = GetModelInfo(EntityRenderModelGuid(c));
+    if (!ct || !cmi || !cmi->valid)
+      return;
+    Vector3 mn{}, mx{};
+    const Vector3 pos = (c == anchor) ? anchorPrevPos : ct->position;
+    buildBox(*ct, pos, cmi->bounds, mn, mx);
+    if (c == anchor)
+      anchorIdx = nodes.size();
+    nodes.push_back(Node{c, mn, mx});
+  });
+
+  if (nodes.size() <= 1)
+    return;
+
+  // BFS de componentes conectados: todas as peças encostadas (tolerância 5 cm)
+  // seguem a peça âncora mantendo o encaixe perfeito; peças soltas longe ficam.
+  constexpr float kTouchTol = 0.05f;
+  auto touching = [](const Node &a, const Node &b) -> bool {
+    const bool ox =
+        (a.wMin.x <= b.wMax.x + kTouchTol) && (a.wMax.x >= b.wMin.x - kTouchTol);
+    const bool oy =
+        (a.wMin.y <= b.wMax.y + kTouchTol) && (a.wMax.y >= b.wMin.y - kTouchTol);
+    const bool oz =
+        (a.wMin.z <= b.wMax.z + kTouchTol) && (a.wMax.z >= b.wMin.z - kTouchTol);
+    return ox && oy && oz;
+  };
+
+  std::vector<uint8_t> visited(nodes.size(), 0);
+  std::vector<size_t> queue;
+  visited[anchorIdx] = 1;
+  queue.push_back(anchorIdx);
+  for (size_t qi = 0; qi < queue.size(); ++qi) {
+    const size_t u = queue[qi];
+    for (size_t v = 0; v < nodes.size(); ++v) {
+      if (!visited[v] && touching(nodes[u], nodes[v])) {
+        visited[v] = 1;
+        queue.push_back(v);
+      }
+    }
+  }
+
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    if (i == anchorIdx || !visited[i])
+      continue;
+    if (Transform3D *st = scene_.Get<Transform3D>(nodes[i].e)) {
+      st->position = Vector3Add(st->position, delta);
+    }
+  }
+}
+
 // ------------------------------------------------------------------ viewport
 
 Vector3 EditorApp::CameraForward() const {
@@ -1697,15 +2102,94 @@ void EditorApp::EnsureViewportSize(int w, int h) {
   viewportDirty_ = true;
 }
 
+bool EditorApp::TryResolveMainGameCamera(Camera3D &outCam, float &outNear,
+                                         float &outFar,
+                                         std::string *outName) {
+  Entity found{};
+  const engine::CameraComponent *foundComp = nullptr;
+  scene_.ForEach<engine::CameraComponent>(
+      [&](Entity e, const engine::CameraComponent &cc) {
+        if (!found.IsValid() && cc.isMain) {
+          found = e;
+          foundComp = &cc;
+        }
+      });
+  if (!found.IsValid() || !foundComp)
+    return false;
+
+  const Matrix w = ResolveEntityWorldMatrix(found);
+  const Vector3 pos{w.m12, w.m13, w.m14};
+  // Frente local = +Z (consistente com modelos glTF)
+  Vector3 fwd{w.m8, w.m9, w.m10};
+  if (Vector3LengthSqr(fwd) > 1e-6f)
+    fwd = Vector3Normalize(fwd);
+  else
+    fwd = {0.0f, 0.0f, 1.0f};
+
+  Vector3 up{w.m4, w.m5, w.m6};
+  if (Vector3LengthSqr(up) > 1e-6f)
+    up = Vector3Normalize(up);
+  else
+    up = {0.0f, 1.0f, 0.0f};
+
+  outCam.position = pos;
+  outCam.target = Vector3Add(pos, fwd);
+  outCam.up = up;
+  outCam.fovy = std::clamp(foundComp->fovy, 15.0f, 130.0f);
+  outCam.projection = CAMERA_PERSPECTIVE;
+  outNear = std::max(0.01f, foundComp->nearClip);
+  outFar = std::max(outNear + 1.0f, foundComp->farClip);
+  if (outName)
+    *outName = scene_.Name(found);
+  return true;
+}
+
 void EditorApp::RenderViewportTexture(engine::EngineContext &ctx) {
   engine::RenderingServer &r = ctx.renderer;
   r.Debug().SetEnabled(true);
 
+  Camera3D activeCam = camera_;
+  float nearClip = 0.05f;
+  float farClip = 300.0f;
+  const bool usingGameCam =
+      (mode_ == EditorMode::Playing && useGameCameraInPlay_ &&
+       TryResolveMainGameCamera(activeCam, nearClip, farClip));
+  (void)nearClip;
+  (void)farClip;
+
+  // Coleta luzes dinâmicas da Scene (1 Direcional + até 8 Point Lights)
+  bool hasDirLight = false;
+  engine::PointLightData ptLights[engine::RenderingServer::kMaxPointLights];
+  int ptCount = 0;
+  scene_.ForEach<engine::LightComponent>(
+      [&](Entity e, const engine::LightComponent &lc) {
+        if (!lc.enabled)
+          return;
+        const Matrix w = ResolveEntityWorldMatrix(e);
+        const auto lt = static_cast<engine::LightType>(lc.type);
+        if (lt == engine::LightType::Directional && !hasDirLight) {
+          // Direção para a fonte de luz = -frente (+Z) da entidade
+          Vector3 dir{-w.m8, -w.m9, -w.m10};
+          if (Vector3LengthSqr(dir) < 1e-6f)
+            dir = {0.52f, 0.86f, 0.42f};
+          r.SetDirectionalLight(
+              engine::DirectionalLightData{dir, lc.color, lc.intensity});
+          hasDirLight = true;
+        } else if (lt == engine::LightType::Point &&
+                   ptCount < engine::RenderingServer::kMaxPointLights) {
+          ptLights[ptCount++] = engine::PointLightData{
+              Vector3{w.m12, w.m13, w.m14}, lc.color, lc.range, lc.intensity};
+        }
+      });
+  if (!hasDirLight)
+    r.ResetDefaultLights();
+  r.SetPointLights(ptLights, ptCount);
+
   BeginTextureMode(viewportRt_);
-  r.BeginScene(camera_, kSky, vpW_, vpH_);
+  r.BeginScene(activeCam, kSky, vpW_, vpH_);
 
   engine::DebugDraw &dd = r.Debug();
-  if (showGrid_) {
+  if (showGrid_ && !usingGameCam) {
     constexpr int kHalf = 20;
     for (int i = -kHalf; i <= kHalf; ++i) {
       const Color c =
@@ -1765,7 +2249,8 @@ void EditorApp::RenderViewportTexture(engine::EngineContext &ctx) {
                 if (const ModelAnimation *remapped = GetOrRemapClip(
                         modelGuid, setGuid, resolvedName, *model, *srcClip)) {
                   const int frame = ComputeAnimFrame(*anim, *remapped);
-                  UpdateModelAnimation(*model, *remapped, frame);
+                  engine::RenderingServer::UpdateSkinnedModel(*model, *remapped,
+                                                              frame);
                 }
               }
             }
@@ -1783,6 +2268,12 @@ void EditorApp::RenderViewportTexture(engine::EngineContext &ctx) {
       cmd.surfaceOffset = isSkinned ? smr->surfaceOffset : 0.0f;
       cmd.hiddenMeshMask =
           isSkinned ? static_cast<uint32_t>(smr->hiddenMeshMask) : 0u;
+      if (isSkinned && smr->autoMaskCovered) {
+        if (const Model *baseModel = ctx.assets.GetModel(mi->handle)) {
+          cmd.occlusionMask =
+              GetOrBuildOcclusionMask(e, modelGuid, *baseModel);
+        }
+      }
       const float maxScale = std::max(
           {std::fabs(scale.x), std::fabs(scale.y), std::fabs(scale.z)});
       cmd.cullRadius = mi->pivotRadius * maxScale;
@@ -1795,8 +2286,14 @@ void EditorApp::RenderViewportTexture(engine::EngineContext &ctx) {
     }
   });
 
+  // Visualização wireframe de Colliders (verde=collider, vermelho=hitbox,
+  // azul=hurtbox), CharacterControllers (ciano), Câmeras e Luzes via DebugDraw.
+  if (showColliders_ && !usingGameCam) {
+    DrawPhysicsDebugShapes(dd);
+  }
+
   // Destaque OBB da selecionada + Gizmo 3D (somente no modo edição)
-  if (selected_.IsValid() && scene_.IsAlive(selected_)) {
+  if (!usingGameCam && selected_.IsValid() && scene_.IsAlive(selected_)) {
     if (scene_.Get<Transform3D>(selected_)) {
       const Matrix world = ResolveEntityWorldMatrix(selected_);
       const ModelInfo *mi = GetModelInfo(EntityRenderModelGuid(selected_));
@@ -1812,6 +2309,11 @@ void EditorApp::RenderViewportTexture(engine::EngineContext &ctx) {
   }
 
   r.ExecuteScenePasses();
+
+  // UI In-Game (HUD) — renderizada em 2D dentro do Viewport, 100% separada do
+  // ImGui do Editor.
+  engine::HudRenderer::Render(scene_, vpW_, vpH_);
+
   EndTextureMode();
 }
 

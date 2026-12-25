@@ -6,8 +6,11 @@
 #include "engine/assets/asset_database.h"
 #include "engine/assets/asset_watcher.h"
 #include "engine/core/game_app.h"
+#include "engine/scene/behavior.h"
 #include "engine/scene/components.h"
 #include "engine/scene/scene_serializer.h"
+#include "engine/servers/rendering_server.h"
+#include "engine/ui/hud_renderer.h"
 
 #include "raylib.h"
 
@@ -55,6 +58,11 @@ private:
   struct RemappedClipCache {
     ModelAnimation anim{};
     bool valid = false;
+  };
+
+  struct OcclusionMaskCacheEntry {
+    engine::ModelOcclusionMask mask{};
+    std::vector<uint64_t> referencedGuids;
   };
 
   struct AssetPreviewState {
@@ -150,6 +158,12 @@ private:
                                        const ModelAnimation &src);
   int ComputeAnimFrame(const engine::Animator &anim,
                        const ModelAnimation &clip) const;
+  const engine::ModelOcclusionMask *
+  GetOrBuildOcclusionMask(engine::Entity baseEntity,
+                          engine::AssetGuid baseModelGuid,
+                          const Model &baseModel);
+  void ClearOcclusionMasksForGuid(engine::AssetGuid guid);
+  void ClearAllOcclusionMasks();
   void UpdateAnimators(float dt);
   bool TryGetEntityBoneMatrix(engine::Entity target,
                               const std::string &boneName,
@@ -174,6 +188,21 @@ private:
   void DrawInspector();
   void DrawAnimatorInspector(engine::Entity e, engine::Animator &anim);
   void DrawBoneAttachmentInspector(engine::BoneAttachment &ba);
+  void DrawRigidBodyInspector(engine::RigidBody &rb);
+  void DrawColliderInspector(engine::Collider &col);
+  void DrawCharacterControllerInspector(engine::CharacterController &cc);
+  void DrawLightInspector(engine::LightComponent &light);
+  void DrawBehaviorInspector(engine::BehaviorComponent &bc);
+  void DrawPhysicsDebugShapes(engine::DebugDraw &dd);
+  bool TryResolveMainGameCamera(Camera3D &outCam, float &outNear,
+                                float &outFar,
+                                std::string *outName = nullptr);
+  bool HasParentMeshCollider(engine::Entity e) const;
+  bool IsMeshColliderAnchorChild(engine::Entity e) const;
+  bool ApplyMagneticSnapToChild(engine::Entity e, bool forceSnap = false);
+  void MoveConnectedMagneticSiblings(engine::Entity anchor,
+                                     Vector3 anchorPrevPos, Vector3 delta);
+  std::string MakeNextDuplicateName(const std::string &srcName) const;
   void DrawProperty(const engine::PropInfo &p, void *data);
   void DrawAssetBrowser(engine::EngineContext &ctx);
   void DrawFolderTreeNode(const std::string &folderRel,
@@ -197,6 +226,8 @@ private:
 
   engine::Scene scene_;
   engine::TypeRegistry types_;
+  engine::BehaviorRegistry behaviorRegistry_;
+  engine::BehaviorRunner behaviors_;
   engine::Entity selected_{};
   UndoStack undo_;
   EditorState baseline_;
@@ -218,6 +249,7 @@ private:
   std::unordered_map<uint64_t, ModelInfo> models_;
   std::unordered_map<uint64_t, AnimSetCache> animSets_;
   std::unordered_map<std::string, RemappedClipCache> remappedClips_;
+  std::unordered_map<uint64_t, OcclusionMaskCacheEntry> occlusionMasks_;
   std::vector<size_t> assetFilterIdx_;
   std::vector<std::string> assetFolders_;
   std::vector<std::string> gltfBundleDirs_;
@@ -239,6 +271,8 @@ private:
   bool vpHovered_ = false;
   bool vpLooking_ = false;
   bool showGrid_ = true;
+  bool showColliders_ = true;
+  bool useGameCameraInPlay_ = true;
   bool animPreviewEnabled_ = true;
   Gizmo gizmo_{};
   int lastGizmoHover_ = -1;
@@ -267,6 +301,8 @@ private:
   bool openSavePrefab_ = false;
   engine::Entity savePrefabEntity_{};
   std::string savePrefabPath_ = "prefabs/novo.prefab";
+
+  bool openCollisionLayersModal_ = false;
 
   bool openRenameModal_ = false;
   bool renameIsFolder_ = false;
