@@ -115,4 +115,99 @@ void HudRenderer::Render(const Scene &scene, int viewportWidth,
   }
 }
 
+Rectangle HudRenderer::ResolveAnchoredRect(UIAnchor anchor, float offsetX,
+                                           float offsetY, float width,
+                                           float height, int vpW, int vpH) {
+  float ax = 0.0f;
+  float ay = 0.0f;
+  const float fw = static_cast<float>(vpW);
+  const float fh = static_cast<float>(vpH);
+
+  switch (anchor) {
+  case UIAnchor::TopLeft:
+    ax = 0.0f;
+    ay = 0.0f;
+    break;
+  case UIAnchor::TopCenter:
+    ax = (fw - width) * 0.5f;
+    ay = 0.0f;
+    break;
+  case UIAnchor::TopRight:
+    ax = fw - width;
+    ay = 0.0f;
+    break;
+  case UIAnchor::CenterLeft:
+    ax = 0.0f;
+    ay = (fh - height) * 0.5f;
+    break;
+  case UIAnchor::Center:
+    ax = (fw - width) * 0.5f;
+    ay = (fh - height) * 0.5f;
+    break;
+  case UIAnchor::CenterRight:
+    ax = fw - width;
+    ay = (fh - height) * 0.5f;
+    break;
+  case UIAnchor::BottomLeft:
+    ax = 0.0f;
+    ay = fh - height;
+    break;
+  case UIAnchor::BottomCenter:
+    ax = (fw - width) * 0.5f;
+    ay = fh - height;
+    break;
+  case UIAnchor::BottomRight:
+    ax = fw - width;
+    ay = fh - height;
+    break;
+  }
+  return Rectangle{ax + offsetX, ay + offsetY, width, height};
+}
+
+bool HudRenderer::ProjectWorldToScreen(Vector3 worldPos, const Camera3D &cam,
+                                       int vpW, int vpH, Vector2 &outScreen) {
+  const Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+  const Vector3 toPt = Vector3Subtract(worldPos, cam.position);
+  if (Vector3DotProduct(toPt, fwd) <= 0.05f)
+    return false;
+  outScreen = GetWorldToScreenEx(worldPos, cam, vpW, vpH);
+  return true;
+}
+
+void HudRenderer::DrawPanel(Rectangle rec, Color bg, Color border,
+                            float borderThickness) {
+  DrawRectangleRec(rec, bg);
+  if (borderThickness > 0.0f) {
+    DrawRectangleLinesEx(rec, borderThickness, border);
+  }
+}
+
+void HudRenderer::DrawBar(Rectangle rec, float ratio01, Color fill, Color bg,
+                          Color border) {
+  DrawRectangleRec(rec, bg);
+  const float r = std::clamp(ratio01, 0.0f, 1.0f);
+  if (r > 0.0f) {
+    DrawRectangleRec(Rectangle{rec.x, rec.y, rec.width * r, rec.height}, fill);
+  }
+  if (border.a > 0) {
+    DrawRectangleLinesEx(rec, 1.0f, border);
+  }
+}
+
+bool HudRenderer::DrawButton(Rectangle rec, const char *label, int fontSize,
+                             Color bg, Color hoverBg, Color border,
+                             Color textCol, Vector2 mousePos,
+                             bool mousePressed) {
+  const bool hovered = CheckCollisionPointRec(mousePos, rec);
+  DrawRectangleRec(rec, hovered ? hoverBg : bg);
+  DrawRectangleLinesEx(rec, 1.0f, border);
+  if (label && label[0] != '\0') {
+    const int tw = MeasureText(label, fontSize);
+    const int tx = static_cast<int>(rec.x + (rec.width - tw) * 0.5f);
+    const int ty = static_cast<int>(rec.y + (rec.height - fontSize) * 0.5f);
+    DrawText(label, tx, ty, fontSize, textCol);
+  }
+  return hovered && mousePressed;
+}
+
 } // namespace engine

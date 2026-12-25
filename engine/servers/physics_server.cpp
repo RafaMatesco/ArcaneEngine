@@ -9,6 +9,8 @@
 #include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 #include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/ObjectLayer.h>
 #include <Jolt/Physics/Collision/RayCast.h>
@@ -272,6 +274,10 @@ struct PhysicsServer::Impl {
     uint64_t configHash = 0;
   };
 
+  struct VehicleRuntime {
+    float verticalVel = 0.0f;
+  };
+
   struct QueuedContact {
     enum class Kind : uint8_t {
       CollisionEnter,
@@ -399,6 +405,7 @@ struct PhysicsServer::Impl {
   std::unordered_map<uint32_t, BodyMeta> bodyIdToMeta;
 
   std::unordered_map<uint64_t, CharacterEntry> entityToChar;
+  std::unordered_map<uint64_t, VehicleRuntime> entityToVehicle;
 
   std::mutex eventMutex;
   std::vector<QueuedContact> queuedEvents;
@@ -680,6 +687,7 @@ void PhysicsServer::ClearWorld() {
     return;
 
   impl_->entityToChar.clear();
+  impl_->entityToVehicle.clear();
 
   JPH::BodyInterface &bi = impl_->physicsSystem->GetBodyInterface();
   std::vector<JPH::BodyID> toDestroy;
@@ -956,6 +964,85 @@ void PhysicsServer::SyncAndStep(Scene &scene, float fixedDt, EventBus &events,
     }
   }
 
+  // 4b) Simula VehicleComponent (suspensão por raycast + direção arcade-tática
+  // responsiva, compatível com rampas e modificadores de gravidade).
+  scene.ForEach<VehicleComponent>([&](Entity e, VehicleComponent &vc) {
+    Transform3D *t = scene.Get<Transform3D>(e);
+    if (!t)
+      return;
+    const uint64_t key = EntityKey(e);
+    auto &vr = impl_->entityToVehicle[key];
+
+    // Direção frontal (+Z local rotacionado pelo yaw)
+    const float yawRad = t->rotationDeg.y * DEG2RAD;
+    const Vector3 fwd{std::sin(yawRad), 0.0f, std::cos(yawRad)};
+
+    // Aceleração / frenagem / arrasto
+    const float throttle = std::clamp(vc.throttleInput, -1.0f, 1.0f);
+    if (vc.handbrake) {
+      const float drag = std::min(std::fabs(vc.currentSpeed), vc.brakeForce * 1.35f * fixedDt);
+      vc.currentSpeed -= (vc.currentSpeed >= 0.0f ? drag : -drag);
+    } else if (std::fabs(throttle) > 0.01f) {
+      const bool braking =
+          (throttle > 0.0f && vc.currentSpeed < -0.5f) ||
+          (throttle < 0.0f && vc.currentSpeed > 0.5f);
+      const float accel = braking ? vc.brakeForce : vc.acceleration;
+      vc.currentSpeed += throttle * accel * fixedDt;
+    } else {
+      const float drag = std::min(std::fabs(vc.currentSpeed), 6.5f * fixedDt);
+      vc.currentSpeed -= (vc.currentSpeed >= 0.0f ? drag : -drag);
+    }
+    const float effMax =
+        vc.maxSpeed / std::max(0.5f, std::sqrt(std::max(0.25f, vc.gravityScale)));
+    vc.currentSpeed = std::clamp(vc.currentSpeed, -effMax * 0.45f, effMax);
+
+    // Esterçamento proporcional à velocidade
+    if (std::fabs(vc.currentSpeed) > 0.35f) {
+      const float speedFactor =
+          std::clamp(std::fabs(vc.currentSpeed) / 6.0f, 0.25f, 1.0f);
+      const float dirSign = (vc.currentSpeed >= 0.0f) ? 1.0f : -1.0f;
+      t->rotationDeg.y += std::clamp(vc.steerInput, -1.0f, 1.0f) *
+                          vc.turnSpeedDeg * speedFactor * dirSign * fixedDt;
+    }
+
+    // Raycast de chão / rampa (ignora camada do próprio veículo usando World=1|Default=0)
+    const float rayStartY = t->position.y + vc.suspensionHeight + 0.45f;
+    const float rayLen = vc.suspensionHeight + 1.05f;
+    RaycastHit gHit{};
+    const bool hitGround =
+        Raycast({t->position.x, rayStartY, t->position.z}, {0.0f, -1.0f, 0.0f},
+                rayLen, gHit, CollisionLayerBit(1) | CollisionLayerBit(0));
+
+    if (hitGround && gHit.entity != e &&
+        (rayStartY - gHit.distance) >= t->position.y - 0.35f) {
+      vc.grounded = true;
+      vr.verticalVel = 0.0f;
+      t->position.y = gHit.point.y;
+    } else {
+      vc.grounded = false;
+      vr.verticalVel += (-19.62f * std::max(0.0f, vc.gravityScale)) * fixedDt;
+      t->position.y += vr.verticalVel * fixedDt;
+    }
+
+    // Movimento horizontal com checagem frontal contra paredes
+    const Vector3 stepMove = Vector3Scale(fwd, vc.currentSpeed * fixedDt);
+    const float stepLen = Vector3Length(stepMove);
+    if (stepLen > 1e-4f) {
+      RaycastHit wallHit{};
+      const Vector3 probeOrigin{t->position.x, t->position.y + 0.75f,
+                                t->position.z};
+      const Vector3 probeDir = Vector3Scale(stepMove, 1.0f / stepLen);
+      if (Raycast(probeOrigin, probeDir, stepLen + 1.9f, wallHit,
+                  CollisionLayerBit(1)) &&
+          wallHit.entity != e && std::fabs(wallHit.normal.y) < 0.5f) {
+        vc.currentSpeed *= -0.25f;
+      } else {
+        t->position.x += stepMove.x;
+        t->position.z += stepMove.z;
+      }
+    }
+  });
+
   // 5) Sincroniza de volta os RigidBodies dinâmicos para Transform3D
   for (const auto &[_, meta] : impl_->entityToBody) {
     if (!meta.isDynamic || !scene.IsAlive(meta.entity))
@@ -1056,6 +1143,148 @@ bool PhysicsServer::Raycast(Vector3 origin, Vector3 direction,
         bodyLock.GetBody().GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, hitPos));
   }
   return true;
+}
+
+size_t PhysicsServer::OverlapSphere(Vector3 center, float radius,
+                                    Entity *outEntities, size_t maxResults,
+                                    uint32_t layerMask) const {
+  if (!impl_ || !impl_->initialized || !outEntities || maxResults == 0 ||
+      radius <= 0.0f) {
+    return 0;
+  }
+
+  JPH::SphereShape shape(radius);
+  JPH::CollideShapeSettings settings;
+  JPH::AllHitCollisionCollector<JPH::CollideShapeCollector> collector;
+  MaskBroadPhaseFilter bpFilter;
+  MaskObjectLayerFilter objFilter(layerMask);
+
+  const JPH::RMat44 xform =
+      JPH::RMat44::sTranslation(JPH::RVec3(center.x, center.y, center.z));
+  impl_->physicsSystem->GetNarrowPhaseQuery().CollideShape(
+      &shape, JPH::Vec3::sReplicate(1.0f), xform, settings, JPH::RVec3::sZero(),
+      collector, bpFilter, objFilter);
+
+  size_t written = 0;
+  std::lock_guard<std::mutex> lock(impl_->metaMutex);
+  for (const auto &hit : collector.mHits) {
+    if (written >= maxResults)
+      break;
+    auto it = impl_->bodyIdToMeta.find(hit.mBodyID2.GetIndexAndSequenceNumber());
+    if (it == impl_->bodyIdToMeta.end())
+      continue;
+    const Entity ent = it->second.entity;
+    bool dup = false;
+    for (size_t i = 0; i < written; ++i) {
+      if (outEntities[i] == ent) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup)
+      outEntities[written++] = ent;
+  }
+  return written;
+}
+
+size_t PhysicsServer::OverlapBox(Vector3 center, Vector3 halfExtents,
+                                 Quaternion rotation, Entity *outEntities,
+                                 size_t maxResults, uint32_t layerMask) const {
+  if (!impl_ || !impl_->initialized || !outEntities || maxResults == 0)
+    return 0;
+
+  JPH::BoxShape shape(JPH::Vec3(std::max(0.01f, halfExtents.x),
+                                std::max(0.01f, halfExtents.y),
+                                std::max(0.01f, halfExtents.z)));
+  JPH::CollideShapeSettings settings;
+  JPH::AllHitCollisionCollector<JPH::CollideShapeCollector> collector;
+  MaskBroadPhaseFilter bpFilter;
+  MaskObjectLayerFilter objFilter(layerMask);
+
+  const JPH::RMat44 xform = JPH::RMat44::sRotationTranslation(
+      ToJolt(rotation), JPH::RVec3(center.x, center.y, center.z));
+  impl_->physicsSystem->GetNarrowPhaseQuery().CollideShape(
+      &shape, JPH::Vec3::sReplicate(1.0f), xform, settings, JPH::RVec3::sZero(),
+      collector, bpFilter, objFilter);
+
+  size_t written = 0;
+  std::lock_guard<std::mutex> lock(impl_->metaMutex);
+  for (const auto &hit : collector.mHits) {
+    if (written >= maxResults)
+      break;
+    auto it = impl_->bodyIdToMeta.find(hit.mBodyID2.GetIndexAndSequenceNumber());
+    if (it == impl_->bodyIdToMeta.end())
+      continue;
+    const Entity ent = it->second.entity;
+    bool dup = false;
+    for (size_t i = 0; i < written; ++i) {
+      if (outEntities[i] == ent) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup)
+      outEntities[written++] = ent;
+  }
+  return written;
+}
+
+void PhysicsServer::AddImpulse(Entity e, Vector3 impulse) {
+  if (!impl_ || !impl_->initialized)
+    return;
+  JPH::BodyID bid{};
+  {
+    std::lock_guard<std::mutex> lock(impl_->metaMutex);
+    auto it = impl_->entityToBody.find(EntityKey(e));
+    if (it == impl_->entityToBody.end())
+      return;
+    bid = it->second.bodyId;
+  }
+  impl_->physicsSystem->GetBodyInterface().AddImpulse(bid, ToJolt(impulse));
+}
+
+void PhysicsServer::SetLinearVelocity(Entity e, Vector3 velocity) {
+  if (!impl_ || !impl_->initialized)
+    return;
+  JPH::BodyID bid{};
+  {
+    std::lock_guard<std::mutex> lock(impl_->metaMutex);
+    auto it = impl_->entityToBody.find(EntityKey(e));
+    if (it == impl_->entityToBody.end())
+      return;
+    bid = it->second.bodyId;
+  }
+  impl_->physicsSystem->GetBodyInterface().SetLinearVelocity(bid,
+                                                             ToJolt(velocity));
+}
+
+Vector3 PhysicsServer::GetLinearVelocity(Entity e) const {
+  if (!impl_ || !impl_->initialized)
+    return Vector3{0.0f, 0.0f, 0.0f};
+  JPH::BodyID bid{};
+  {
+    std::lock_guard<std::mutex> lock(impl_->metaMutex);
+    auto it = impl_->entityToBody.find(EntityKey(e));
+    if (it == impl_->entityToBody.end())
+      return Vector3{0.0f, 0.0f, 0.0f};
+    bid = it->second.bodyId;
+  }
+  return FromJolt(
+      impl_->physicsSystem->GetBodyInterface().GetLinearVelocity(bid));
+}
+
+void PhysicsServer::SetGravityFactor(Entity e, float factor) {
+  if (!impl_ || !impl_->initialized)
+    return;
+  JPH::BodyID bid{};
+  {
+    std::lock_guard<std::mutex> lock(impl_->metaMutex);
+    auto it = impl_->entityToBody.find(EntityKey(e));
+    if (it == impl_->entityToBody.end())
+      return;
+    bid = it->second.bodyId;
+  }
+  impl_->physicsSystem->GetBodyInterface().SetGravityFactor(bid, factor);
 }
 
 } // namespace engine

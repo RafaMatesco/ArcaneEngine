@@ -109,6 +109,21 @@ struct CharacterController {
   bool grounded = false;                     // atualizado pelo PhysicsServer
 };
 
+// Veículo terrestre genérico com suspensão por raycast e controle arcade-tático.
+struct VehicleComponent {
+  float maxSpeed = 24.0f;
+  float acceleration = 18.0f;
+  float brakeForce = 32.0f;
+  float turnSpeedDeg = 115.0f;
+  float suspensionHeight = 0.65f;
+  float gravityScale = 1.0f;
+  float throttleInput = 0.0f; // [-1..1]
+  float steerInput = 0.0f;    // [-1..1]
+  bool handbrake = false;
+  float currentSpeed = 0.0f; // saída (m/s)
+  bool grounded = false;     // saída
+};
+
 // Câmera de jogo. No modo Play, o Viewport alterna para a câmera marcada como
 // isMain.
 struct CameraComponent {
@@ -294,6 +309,16 @@ inline void RegisterBuiltinComponents(TypeRegistry &reg) {
       .AddInt("mask", &CharacterController::mask)
       .AddVec3("desiredVelocity", &CharacterController::desiredVelocity)
       .AddBool("grounded", &CharacterController::grounded);
+
+  reg.Register<VehicleComponent>("VehicleComponent")
+      .AddFloat("maxSpeed", &VehicleComponent::maxSpeed, 1.0f, 100.0f)
+      .AddFloat("acceleration", &VehicleComponent::acceleration, 1.0f, 100.0f)
+      .AddFloat("brakeForce", &VehicleComponent::brakeForce, 1.0f, 150.0f)
+      .AddFloat("turnSpeedDeg", &VehicleComponent::turnSpeedDeg, 10.0f, 360.0f)
+      .AddFloat("suspensionHeight", &VehicleComponent::suspensionHeight, 0.1f,
+                3.0f)
+      .AddFloat("gravityScale", &VehicleComponent::gravityScale, 0.0f, 10.0f)
+      .AddBool("grounded", &VehicleComponent::grounded);
 
   reg.Register<CameraComponent>("CameraComponent")
       .AddFloat("fovy", &CameraComponent::fovy, 15.0f, 130.0f)

@@ -86,6 +86,9 @@ uniform int pointLightCount;
 uniform vec3 pointLightPos[8];
 uniform vec3 pointLightColor[8];
 uniform vec2 pointLightParams[8]; // x = range, y = intensity
+uniform vec3 fogColor;
+uniform vec3 fogParams; // x = start, y = end, z = maxDensity
+uniform float ambientFloor;
 uniform int ignoreVertexColor;
 
 out vec4 finalColor;
@@ -136,15 +139,45 @@ void main() {
     vec3 vCol = (ignoreVertexColor != 0) ? vec3(1.0) : fragColor.rgb;
     vec3 baseColor = texelColor.rgb * vCol * colDiffuse.rgb;
     vec3 dirContrib = baseColor * toon * lightTint * max(dirLightIntensity, 0.0);
-    vec3 ambientFloor = baseColor * 0.18;
-    vec3 color = max(dirContrib, ambientFloor) + baseColor * pointAccum + vec3(rimFactor);
+    vec3 amb = baseColor * max(ambientFloor, 0.04);
+    vec3 color = max(dirContrib, amb) + baseColor * pointAccum + vec3(rimFactor);
 
     float dist = length(viewPos - fragPosition);
-    float fogFactor = smoothstep(85.0, 210.0, dist) * 0.55;
-    vec3 fogColor = vec3(0.62, 0.78, 0.92);
+    float fogFactor = smoothstep(fogParams.x, max(fogParams.y, fogParams.x + 1.0), dist) * fogParams.z;
     color = mix(color, fogColor, fogFactor);
 
     finalColor = vec4(color, alpha);
+}
+)";
+
+constexpr const char *kBloomFragmentShader = R"(
+#version 330
+in vec2 fragTexCoord;
+in vec4 fragColor;
+uniform sampler2D texture0;
+uniform float bloomThreshold;
+uniform float bloomIntensity;
+uniform vec2 texelSize;
+out vec4 finalColor;
+
+vec3 ExtractBright(vec3 c) {
+    float lum = max(c.r, max(c.g, c.b));
+    float soft = smoothstep(bloomThreshold, bloomThreshold + 0.35, lum);
+    return c * soft;
+}
+
+void main() {
+    vec4 base = texture(texture0, fragTexCoord);
+    vec3 acc = vec3(0.0);
+    // 9-tap wide emissive glow kernel
+    for (int x = -2; x <= 2; ++x) {
+        for (int y = -2; y <= 2; ++y) {
+            vec2 off = vec2(float(x), float(y)) * texelSize * 2.5;
+            acc += ExtractBright(texture(texture0, fragTexCoord + off).rgb);
+        }
+    }
+    acc /= 25.0;
+    finalColor = vec4(base.rgb + acc * bloomIntensity, base.a);
 }
 )";
 
@@ -221,8 +254,12 @@ void RenderingServer::Init(AssetManager &assets) {
   translucentQueue_.reserve(64);
   skinnedQueue_.reserve(96);
   vfxOrbQueue_.reserve(256);
-  vfxParticleQueue_.reserve(512);
+  vfxParticleQueue_.reserve(1024);
   vfxCylinderQueue_.reserve(64);
+  vfxRingQueue_.reserve(128);
+  vfxBeamQueue_.reserve(128);
+  vfxBoxQueue_.reserve(128);
+  submittedPointLights_.reserve(64);
 
   toonShaderHandle_ = assets.LoadShaderFromSource(
       "engine_toon", kToonVertexShader, kToonFragmentShader);
@@ -236,6 +273,9 @@ void RenderingServer::Init(AssetManager &assets) {
     pointLightPosLoc_ = GetShaderLocation(toonShader_, "pointLightPos");
     pointLightColorLoc_ = GetShaderLocation(toonShader_, "pointLightColor");
     pointLightParamsLoc_ = GetShaderLocation(toonShader_, "pointLightParams");
+    fogColorLoc_ = GetShaderLocation(toonShader_, "fogColor");
+    fogParamsLoc_ = GetShaderLocation(toonShader_, "fogParams");
+    ambientFloorLoc_ = GetShaderLocation(toonShader_, "ambientFloor");
     ignoreVColLoc_ = GetShaderLocation(toonShader_, "ignoreVertexColor");
     surfaceOffsetLoc_ = GetShaderLocation(toonShader_, "surfaceOffset");
 
@@ -246,6 +286,15 @@ void RenderingServer::Init(AssetManager &assets) {
     SetShaderValue(toonShader_, surfaceOffsetLoc_, &zeroOffset,
                    SHADER_UNIFORM_FLOAT);
     shaderReady_ = true;
+  }
+
+  bloomShaderHandle_ = assets.LoadShaderFromSource(
+      "engine_bloom", nullptr, kBloomFragmentShader);
+  if (Shader *bs = assets.GetShader(bloomShaderHandle_)) {
+    bloomShader_ = *bs;
+    bloomThresholdLoc_ = GetShaderLocation(bloomShader_, "bloomThreshold");
+    bloomIntensityLoc_ = GetShaderLocation(bloomShader_, "bloomIntensity");
+    bloomTexelLoc_ = GetShaderLocation(bloomShader_, "texelSize");
   }
 
   initialized_ = true;
@@ -274,6 +323,19 @@ void RenderingServer::Shutdown() {
   rigs_.clear();
   if (++rigGeneration_ == 0)
     rigGeneration_ = 1;
+
+  if (postRt_.id != 0) {
+    UnloadRenderTexture(postRt_);
+    postRt_ = {};
+  }
+  postW_ = 0;
+  postH_ = 0;
+  postActive_ = false;
+  if (assets_ && bloomShaderHandle_.IsValid()) {
+    assets_->Release(bloomShaderHandle_);
+  }
+  bloomShaderHandle_ = {};
+  bloomShader_ = {};
 
   if (assets_ && shaderReady_) {
     assets_->Release(toonShaderHandle_);
@@ -919,6 +981,60 @@ void RenderingServer::SetPointLights(const PointLightData *lights, int count) {
   }
 }
 
+void RenderingServer::SubmitPointLight(const PointLightData &light) {
+  submittedPointLights_.push_back(light);
+}
+
+void RenderingServer::SetAtmosphere(const AtmosphereConfig &atm) {
+  atmosphere_ = atm;
+}
+
+void RenderingServer::SetBloomEnabled(bool enabled, float threshold,
+                                      float intensity) {
+  bloomEnabled_ = enabled;
+  bloomThreshold_ = std::clamp(threshold, 0.1f, 2.0f);
+  bloomIntensity_ = std::clamp(intensity, 0.0f, 3.0f);
+}
+
+void RenderingServer::BeginPostProcess(int width, int height) {
+  if (!bloomEnabled_ || bloomShader_.id == 0 || width < 16 || height < 16) {
+    postActive_ = false;
+    return;
+  }
+  if (postRt_.id == 0 || postW_ != width || postH_ != height) {
+    if (postRt_.id != 0)
+      UnloadRenderTexture(postRt_);
+    postRt_ = LoadRenderTexture(width, height);
+    SetTextureFilter(postRt_.texture, TEXTURE_FILTER_BILINEAR);
+    postW_ = width;
+    postH_ = height;
+  }
+  BeginTextureMode(postRt_);
+  postActive_ = true;
+}
+
+void RenderingServer::EndPostProcess() {
+  if (!postActive_)
+    return;
+  EndTextureMode();
+  postActive_ = false;
+
+  const float texel[2] = {1.0f / static_cast<float>(std::max(1, postW_)),
+                          1.0f / static_cast<float>(std::max(1, postH_))};
+  SetShaderValue(bloomShader_, bloomThresholdLoc_, &bloomThreshold_,
+                 SHADER_UNIFORM_FLOAT);
+  SetShaderValue(bloomShader_, bloomIntensityLoc_, &bloomIntensity_,
+                 SHADER_UNIFORM_FLOAT);
+  SetShaderValue(bloomShader_, bloomTexelLoc_, texel, SHADER_UNIFORM_VEC2);
+
+  BeginShaderMode(bloomShader_);
+  DrawTextureRec(postRt_.texture,
+                 Rectangle{0.0f, 0.0f, static_cast<float>(postW_),
+                           -static_cast<float>(postH_)},
+                 Vector2{0.0f, 0.0f}, WHITE);
+  EndShaderMode();
+}
+
 void RenderingServer::ResetDefaultLights() {
   dirLight_ = DirectionalLightData{
       Vector3Normalize(Vector3{0.52f, 0.86f, 0.42f}),
@@ -943,6 +1059,10 @@ void RenderingServer::BeginScene(const Camera3D &camera, Color skyClearColor,
   vfxOrbQueue_.clear();
   vfxParticleQueue_.clear();
   vfxCylinderQueue_.clear();
+  vfxRingQueue_.clear();
+  vfxBeamQueue_.clear();
+  vfxBoxQueue_.clear();
+  submittedPointLights_.clear();
   currentStats_ = RenderStats{};
 
   for (auto &rig : rigs_) {
@@ -1028,6 +1148,29 @@ void RenderingServer::SubmitVfxWireCylinder(const VfxWireCylinderCmd &cmd) {
   if (!frustum_.ContainsSphere(cmd.position, r + 1.0f, 180.0f))
     return;
   vfxCylinderQueue_.push_back(cmd);
+}
+
+void RenderingServer::SubmitVfxRing(const VfxRingCmd &cmd) {
+  if (cmd.radius <= 0.01f)
+    return;
+  if (!frustum_.ContainsSphere(cmd.center, cmd.radius + 0.5f, 160.0f))
+    return;
+  vfxRingQueue_.push_back(cmd);
+}
+
+void RenderingServer::SubmitVfxBeam(const VfxBeamCmd &cmd) {
+  const Vector3 mid = Vector3Scale(Vector3Add(cmd.start, cmd.end), 0.5f);
+  const float halfLen = Vector3Distance(cmd.start, cmd.end) * 0.5f;
+  if (!frustum_.ContainsSphere(mid, halfLen + 0.5f, 180.0f))
+    return;
+  vfxBeamQueue_.push_back(cmd);
+}
+
+void RenderingServer::SubmitVfxBox(const VfxBoxCmd &cmd) {
+  const float r = std::max({cmd.size.x, cmd.size.y, cmd.size.z}) * 0.9f;
+  if (!frustum_.ContainsSphere(cmd.center, r + 0.5f, 180.0f))
+    return;
+  vfxBoxQueue_.push_back(cmd);
 }
 
 // ---------------------------------------------------------------- Render
@@ -1264,9 +1407,33 @@ void RenderingServer::ExecuteUnlitVfxPass() {
     DrawCylinderWires(cyl.position, cyl.radiusTop, cyl.radiusBottom, cyl.height,
                       cyl.slices, cyl.color);
   }
-  currentStats_.vfxPrimitives =
-      static_cast<uint32_t>(vfxOrbQueue_.size() + vfxParticleQueue_.size() +
-                            vfxCylinderQueue_.size());
+  for (const auto &ring : vfxRingQueue_) {
+    const int segs = std::clamp(ring.segments, 8, 48);
+    const float step = 2.0f * PI / static_cast<float>(segs);
+    Vector3 prev{};
+    for (int i = 0; i <= segs; ++i) {
+      const float a = step * static_cast<float>(i);
+      const Vector3 pt{ring.center.x + std::cos(a) * ring.radius, ring.center.y,
+                       ring.center.z + std::sin(a) * ring.radius};
+      if (i > 0)
+        DrawLine3D(prev, pt, ring.color);
+      prev = pt;
+    }
+  }
+  for (const auto &beam : vfxBeamQueue_) {
+    DrawCylinderEx(beam.start, beam.end, beam.radius, beam.radius, 8,
+                   beam.color);
+  }
+  for (const auto &bx : vfxBoxQueue_) {
+    if (bx.wireOnly)
+      DrawCubeWiresV(bx.center, bx.size, bx.color);
+    else
+      DrawCubeV(bx.center, bx.size, bx.color);
+  }
+  currentStats_.vfxPrimitives = static_cast<uint32_t>(
+      vfxOrbQueue_.size() + vfxParticleQueue_.size() +
+      vfxCylinderQueue_.size() + vfxRingQueue_.size() + vfxBeamQueue_.size() +
+      vfxBoxQueue_.size());
 }
 
 void RenderingServer::ExecuteScenePasses() {
@@ -1286,6 +1453,37 @@ void RenderingServer::ExecuteScenePasses() {
                          dirLight_.color.b / 255.0f};
     SetShaderValue(toonShader_, dirLightColorLoc_, lc, SHADER_UNIFORM_VEC3);
     SetShaderValue(toonShader_, dirLightIntensityLoc_, &dirLight_.intensity,
+                   SHADER_UNIFORM_FLOAT);
+
+    // Se luzes foram submetidas dinamicamente neste frame, seleciona as 8 mais
+    // próximas da câmera (zero alocação).
+    if (!submittedPointLights_.empty()) {
+      const Vector3 camP = activeCamera_.position;
+      const size_t n =
+          std::min(submittedPointLights_.size(), static_cast<size_t>(kMaxPointLights));
+      if (submittedPointLights_.size() > n) {
+        std::nth_element(
+            submittedPointLights_.begin(),
+            submittedPointLights_.begin() + static_cast<ptrdiff_t>(n),
+            submittedPointLights_.end(),
+            [camP](const PointLightData &a, const PointLightData &b) {
+              return Vector3DistanceSqr(a.position, camP) <
+                     Vector3DistanceSqr(b.position, camP);
+            });
+      }
+      pointLightCount_ = static_cast<int>(n);
+      for (size_t i = 0; i < n; ++i)
+        pointLights_[i] = submittedPointLights_[i];
+    }
+
+    const float fc[3] = {atmosphere_.fogColor.r / 255.0f,
+                         atmosphere_.fogColor.g / 255.0f,
+                         atmosphere_.fogColor.b / 255.0f};
+    const float fp[3] = {atmosphere_.fogStart, atmosphere_.fogEnd,
+                         atmosphere_.fogDensity};
+    SetShaderValue(toonShader_, fogColorLoc_, fc, SHADER_UNIFORM_VEC3);
+    SetShaderValue(toonShader_, fogParamsLoc_, fp, SHADER_UNIFORM_VEC3);
+    SetShaderValue(toonShader_, ambientFloorLoc_, &atmosphere_.ambientFloor,
                    SHADER_UNIFORM_FLOAT);
 
     SetShaderValue(toonShader_, pointLightCountLoc_, &pointLightCount_,

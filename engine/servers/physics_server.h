@@ -96,6 +96,21 @@ public:
   bool Raycast(Vector3 origin, Vector3 direction, float maxDistance,
                RaycastHit &outHit, uint32_t layerMask = 0xFFFFFFFFu) const;
 
+  // Consultas espaciais de sobreposição (sem alocação dinâmica, ideais para
+  // explosões, áreas de gravidade e arcos de corte corpo-a-corpo).
+  size_t OverlapSphere(Vector3 center, float radius, Entity *outEntities,
+                       size_t maxResults,
+                       uint32_t layerMask = 0xFFFFFFFFu) const;
+  size_t OverlapBox(Vector3 center, Vector3 halfExtents, Quaternion rotation,
+                    Entity *outEntities, size_t maxResults,
+                    uint32_t layerMask = 0xFFFFFFFFu) const;
+
+  // Controle dinâmico em runtime sobre corpos rígidos.
+  void AddImpulse(Entity e, Vector3 impulse);
+  void SetLinearVelocity(Entity e, Vector3 velocity);
+  Vector3 GetLinearVelocity(Entity e) const;
+  void SetGravityFactor(Entity e, float factor);
+
   void SetGravity(Vector3 gravity);
   Vector3 GetGravity() const;
 

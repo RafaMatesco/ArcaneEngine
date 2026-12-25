@@ -97,6 +97,35 @@ struct VfxOrbCmd {
   float coreScale = 0.5f;
 };
 
+struct AtmosphereConfig {
+  Color fogColor{158, 199, 235, 255};
+  float fogStart = 85.0f;
+  float fogEnd = 210.0f;
+  float fogDensity = 0.55f;
+  float ambientFloor = 0.18f;
+};
+
+struct VfxRingCmd {
+  Vector3 center{};
+  float radius = 1.0f;
+  Color color{255, 255, 255, 255};
+  int segments = 24;
+};
+
+struct VfxBeamCmd {
+  Vector3 start{};
+  Vector3 end{};
+  float radius = 0.08f;
+  Color color{255, 255, 255, 255};
+};
+
+struct VfxBoxCmd {
+  Vector3 center{};
+  Vector3 size{1.0f, 1.0f, 1.0f};
+  Color color{255, 255, 255, 255};
+  bool wireOnly = false;
+};
+
 struct VfxWireCylinderCmd {
   Vector3 position{};
   float radiusTop = 1.0f;
@@ -180,7 +209,21 @@ public:
   // Configura iluminação dinâmica do frame (Direcional + até 8 Point Lights).
   void SetDirectionalLight(const DirectionalLightData &light);
   void SetPointLights(const PointLightData *lights, int count);
+  // Submete uma luz pontual dinâmica para este frame (culling automático para
+  // as 8 mais próximas da câmera, sem alocações).
+  void SubmitPointLight(const PointLightData &light);
   void ResetDefaultLights();
+
+  // Configura atmosfera (neblina noturna/diurna e piso ambiente).
+  void SetAtmosphere(const AtmosphereConfig &atm);
+  const AtmosphereConfig &GetAtmosphere() const { return atmosphere_; }
+
+  // Bloom pós-processamento opcional (para cenas dark + magias emissivas).
+  void SetBloomEnabled(bool enabled, float threshold = 0.72f,
+                       float intensity = 0.65f);
+  bool IsBloomEnabled() const { return bloomEnabled_; }
+  void BeginPostProcess(int width, int height);
+  void EndPostProcess();
 
   // Inicia a coleta de comandos para o frame 3D atual.
   void BeginScene(const Camera3D &camera, Color skyClearColor,
@@ -194,6 +237,9 @@ public:
   void SubmitVfxOrb(const VfxOrbCmd &cmd);
   void SubmitVfxParticle(const Vector3 &position, float radius, Color color);
   void SubmitVfxWireCylinder(const VfxWireCylinderCmd &cmd);
+  void SubmitVfxRing(const VfxRingCmd &cmd);
+  void SubmitVfxBeam(const VfxBeamCmd &cmd);
+  void SubmitVfxBox(const VfxBoxCmd &cmd);
 
   // Executa todos os passes 3D ordenados (do ClearBackground até EndMode3D).
   void ExecuteScenePasses();
@@ -274,6 +320,9 @@ private:
   int pointLightPosLoc_ = -1;
   int pointLightColorLoc_ = -1;
   int pointLightParamsLoc_ = -1;
+  int fogColorLoc_ = -1;
+  int fogParamsLoc_ = -1;
+  int ambientFloorLoc_ = -1;
   int ignoreVColLoc_ = -1;
   int surfaceOffsetLoc_ = -1;
   bool shaderReady_ = false;
@@ -281,7 +330,22 @@ private:
 
   DirectionalLightData dirLight_{};
   std::array<PointLightData, kMaxPointLights> pointLights_{};
+  std::vector<PointLightData> submittedPointLights_;
   int pointLightCount_ = 0;
+  AtmosphereConfig atmosphere_{};
+
+  bool bloomEnabled_ = false;
+  float bloomThreshold_ = 0.72f;
+  float bloomIntensity_ = 0.65f;
+  ShaderHandle bloomShaderHandle_{};
+  Shader bloomShader_{};
+  int bloomThresholdLoc_ = -1;
+  int bloomIntensityLoc_ = -1;
+  int bloomTexelLoc_ = -1;
+  RenderTexture2D postRt_{};
+  int postW_ = 0;
+  int postH_ = 0;
+  bool postActive_ = false;
 
   std::vector<SkinnedRigResource> rigs_;
   uint32_t rigGeneration_ = 1;
@@ -296,6 +360,9 @@ private:
   std::vector<VfxOrbCmd> vfxOrbQueue_;
   std::vector<QueuedParticle> vfxParticleQueue_;
   std::vector<VfxWireCylinderCmd> vfxCylinderQueue_;
+  std::vector<VfxRingCmd> vfxRingQueue_;
+  std::vector<VfxBeamCmd> vfxBeamQueue_;
+  std::vector<VfxBoxCmd> vfxBoxQueue_;
 
   DebugDraw debug_{};
   RenderStats currentStats_{};

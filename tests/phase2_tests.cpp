@@ -787,6 +787,65 @@ static void TestPhase5ProjectConfigAndSchema(const fs::path &dir) {
   CHECK(schemaStr.find("\"UIBar\"") != std::string::npos);
 }
 
+static void TestSprint1EngineExtensions() {
+  // 1. HudRenderer::ResolveAnchoredRect
+  const Rectangle rBR =
+      HudRenderer::ResolveAnchoredRect(UIAnchor::BottomRight, -20, -20, 200, 60,
+                                       1280, 720);
+  CHECK(std::fabs(rBR.x - 1060.0f) < 1e-3f &&
+        std::fabs(rBR.y - 640.0f) < 1e-3f);
+
+  // 2. OverlapSphere / OverlapBox + VehicleComponent
+  PhysicsServer physics;
+  physics.Init();
+  Scene s;
+  EventBus bus;
+
+  Entity floor = s.Create("Floor");
+  s.Add<Transform3D>(floor, Transform3D{{0.0f, -0.5f, 0.0f}, {}, {1, 1, 1}});
+  Collider fc;
+  fc.shape = static_cast<int>(ColliderShape::Box);
+  fc.size = {100.0f, 1.0f, 100.0f};
+  fc.layer = 1;
+  fc.mask = -1;
+  s.Add<Collider>(floor, fc);
+
+  Entity target = s.Create("MagicBarrier");
+  s.Add<Transform3D>(target, Transform3D{{0.0f, 1.0f, 3.0f}, {}, {1, 1, 1}});
+  Collider tc;
+  tc.shape = static_cast<int>(ColliderShape::Box);
+  tc.size = {2.0f, 2.0f, 0.5f};
+  tc.layer = 3;
+  tc.mask = -1;
+  s.Add<Collider>(target, tc);
+
+  Entity car = s.Create("RunicCar");
+  s.Add<Transform3D>(car, Transform3D{{10.0f, 0.2f, 0.0f}, {}, {1, 1, 1}});
+  VehicleComponent vc;
+  vc.throttleInput = 1.0f;
+  s.Add<VehicleComponent>(car, vc);
+
+  for (int i = 0; i < 30; ++i) {
+    physics.SyncAndStep(s, 1.0f / 60.0f, bus);
+  }
+
+  Entity hits[8]{};
+  const size_t nSph = physics.OverlapSphere(
+      {0.0f, 1.0f, 2.5f}, 1.2f, hits, 8, CollisionLayerBit(3));
+  CHECK(nSph == 1 && hits[0] == target);
+
+  const size_t nBox = physics.OverlapBox(
+      {0.0f, 1.0f, 2.6f}, {1.0f, 1.0f, 1.0f}, QuaternionIdentity(), hits, 8,
+      CollisionLayerBit(3));
+  CHECK(nBox == 1 && hits[0] == target);
+
+  // Veículo acelerou para frente (+Z) e manteve-se grounded
+  CHECK(s.Get<VehicleComponent>(car)->grounded);
+  CHECK(s.Get<Transform3D>(car)->position.z > 1.0f);
+
+  physics.Shutdown();
+}
+
 int main() {
   const fs::path dir = fs::temp_directory_path() / "arcane_phase2_tests";
   std::error_code ec;
@@ -806,6 +865,7 @@ int main() {
   TestParentMeshColliderFromChildren();
   TestPhase4ComponentsAudioBehaviorsHud();
   TestPhase5ProjectConfigAndSchema(dir);
+  TestSprint1EngineExtensions();
 
   fs::remove_all(dir, ec);
   std::printf(g_failures == 0 ? "OK: todos os testes passaram\n"
