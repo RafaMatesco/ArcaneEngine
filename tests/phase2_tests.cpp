@@ -2,6 +2,7 @@
 #include "engine/assets/asset_watcher.h"
 #include "engine/assets/project_config.h"
 #include "engine/core/command_queue.h"
+#include "engine/net/net_transport.h"
 #include "engine/platform/file_io.h"
 #include "engine/scene/behavior.h"
 #include "engine/scene/components.h"
@@ -846,6 +847,39 @@ static void TestSprint1EngineExtensions() {
   physics.Shutdown();
 }
 
+static void TestUdpNetTransportLoopback() {
+  UdpTransport host;
+  CHECK(host.StartHost(0)); // porta efêmera livre
+  const uint16_t port = host.LocalPort();
+  CHECK(port > 0);
+
+  UdpTransport client;
+  CHECK(client.ConnectClient("127.0.0.1", port));
+
+  const char msg[] = "ARCANE_PING";
+  CHECK(client.SendToPeer(0, msg, sizeof(msg)));
+
+  char buf[64]{};
+  uint32_t peerId = 0;
+  size_t n = 0;
+  for (int i = 0; i < 50 && n == 0; ++i) {
+    n = host.PollPacket(peerId, buf, sizeof(buf));
+  }
+  CHECK(n == sizeof(msg) && peerId == 1 && host.PeerCount() == 1);
+  CHECK(std::string(buf) == "ARCANE_PING");
+
+  const char reply[] = "ARCANE_PONG";
+  CHECK(host.SendToPeer(peerId, reply, sizeof(reply)));
+  n = 0;
+  for (int i = 0; i < 50 && n == 0; ++i) {
+    n = client.PollPacket(peerId, buf, sizeof(buf));
+  }
+  CHECK(n == sizeof(reply) && std::string(buf) == "ARCANE_PONG");
+
+  client.Stop();
+  host.Stop();
+}
+
 int main() {
   const fs::path dir = fs::temp_directory_path() / "arcane_phase2_tests";
   std::error_code ec;
@@ -866,6 +900,7 @@ int main() {
   TestPhase4ComponentsAudioBehaviorsHud();
   TestPhase5ProjectConfigAndSchema(dir);
   TestSprint1EngineExtensions();
+  TestUdpNetTransportLoopback();
 
   fs::remove_all(dir, ec);
   std::printf(g_failures == 0 ? "OK: todos os testes passaram\n"

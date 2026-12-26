@@ -69,6 +69,7 @@ add_library(arcane_engine STATIC
     engine/scene/scene_serializer.cpp
     engine/scene/scene_schema.cpp
     engine/ui/hud_renderer.cpp
+    engine/net/net_transport.cpp
 )
 
 # Raiz do repo é PUBLIC: consumidores incluem "engine/core/game_app.h".
@@ -80,7 +81,7 @@ target_include_directories(arcane_engine
 
 target_link_libraries(arcane_engine PUBLIC raylib PRIVATE nlohmann_json::nlohmann_json Jolt)
 if (WIN32)
-    target_link_libraries(arcane_engine PRIVATE comdlg32)
+    target_link_libraries(arcane_engine PRIVATE comdlg32 ws2_32)
 endif()
 
 # Testes headless (sem janela/GPU). Ligados por padrão apenas quando a engine é o projeto raiz.
